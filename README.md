@@ -32,6 +32,7 @@ simulator. Open `charts/quickstart/demo.html` to inspect the candles.
 | Goal | Start here |
 | --- | --- |
 | Get market data | [IBKR setup](docs/QUICKSTART.md) requires the official SDK and TWS or Gateway. [Yahoo Finance](docs/YAHOO.md) offers daily previews without TWS. |
+| Study intraday prices | [Compare Berkshire with its public holdings](examples/BRK_study/README.md) using frozen trades and quotes. |
 | Test a strategy | [Backtest a rule](docs/BACKTESTING.md) and [compare results on unseen data](docs/COMPARISON.md). |
 | Run a paper strategy | [Check your account and limits](docs/WORKFLOWS.md) before [using a custom rule](docs/PROGRAMMABLE_PAPER.md). |
 | Monitor a run | [Use the read-only live dashboard or export an HTML report](docs/DASHBOARD.md). |

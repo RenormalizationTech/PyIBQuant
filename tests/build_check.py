@@ -58,6 +58,7 @@ def main() -> None:
                              'examples/paper_aapl.json', 'examples/paper_preflight.py',
                              'examples/paper_cancel_check.py', 'examples/paper_option_strategy.py',
                              'examples/paper_aapl_round_trip.py',
+                             'examples/BRK_study/README.md', 'examples/BRK_study/inputs.py',
                              'mkdocs.yml', 'docs/stylesheets/extra.css', 'docs/STRATEGY_LAB.md',
                              'docs/BACKTESTING.md', 'CONTRIBUTING.md',
                              'contributing/ARCHITECTURE.md', 'contributing/DOCUMENTATION.md'):

@@ -86,6 +86,8 @@ fixed intraday bounds and disallow live mode, duration and session enrichment.
 For an intraday equity lookback ending in the past, omit `start` and pass
 `duration` and `end`. This sends one provider request without session enrichment,
 live updates or older-page loading. Check the returned coverage before analysis.
+The [Berkshire example](https://github.com/RenormalizationTech/PyIBQuant/tree/main/examples/BRK_study)
+freezes these windows with `BarDataset.from_series()` and aligns their closes.
 
 Fixed ranges are paged sequentially. `HistoricalRangeError` retains completed
 pages on failure. Returned rows can be empty; inspect `len(series)`, `error`,

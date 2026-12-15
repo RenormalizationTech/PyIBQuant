@@ -4,6 +4,13 @@
 
 ## Design goals
 
+Keep market-specific logic in PyIBQuant, including contract resolution,
+trading sessions, market data validation, portfolio accounting and execution.
+Use established Python libraries for general numerical and statistical work.
+The [Berkshire study](../examples/BRK_study/README.md) shows how to combine
+PyIBQuant's timestamp alignment with NumPy and pandas for regression and
+event analysis.
+
 Download only the instruments and ranges an experiment needs. Preserve source
 metadata, settings and input fingerprints so another researcher can repeat it.
 Yahoo daily previews lack the provenance required for strict backtests.

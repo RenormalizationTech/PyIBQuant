@@ -4,6 +4,8 @@
 
 - Request bounded intraday stock and ETF bid, ask and midpoint bars. Preserve
   optional trade counts in frozen datasets, alignment and the historical cache.
+- Add a Berkshire research example covering liquidity, lead-lag correlations,
+  exceptional moves and the time it takes price gaps to close.
 
 - Share completed-bar targets between equity simulation and paper runners.
   Restore versioned callback settings and state from run checkpoints.
