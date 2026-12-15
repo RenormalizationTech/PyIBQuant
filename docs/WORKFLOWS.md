@@ -45,8 +45,42 @@ python examples/paper_strategy.py --profile examples/paper_aapl.json --execute
 
 This command can send paper orders. Preserve the printed run ID and journal.
 The profile's caps, lifetime order budget, duration and cleanup policy apply;
-process restarts do not reset them. The provided strategy is above-SMA equity
-long/flat, not a general live callback engine.
+process restarts do not reset them. The example profile defaults to an above-SMA
+long/flat rule. To change the rule, see [programmable strategies](PROGRAMMABLE_PAPER.md).
+
+## Deterministic AAPL paper round trip
+
+Use the existing AAPL strategy profile, journal and broker client **276**.
+Stop any other runner using that client before starting. The journal must
+already identify the selected DU paper account. If your profile specifies an
+account, the command-line value must match it. The harness keeps the journal's
+order stops, unresolved orders, daily budgets and funding history.
+
+```sh
+python examples/paper_aapl_round_trip.py --profile examples/paper_aapl.json \
+  --journal charts/paper/strategy.sqlite3 --account DUYOURACCOUNT
+```
+
+This local preflight reads configuration and journal metadata. Add
+`--execute` only for the intended paper session after reviewing the output.
+Execution checks that the account is flat and reconciled, and that the feed
+has fresh regular-session data. It submits at most one AAPL share on each leg
+using a maximum $500 limit order. The account loss trigger is $25 or the
+profile's tighter limit. The order window lasts at most 300 seconds and ends
+at least 15 minutes before the provider's regular-session close.
+
+The runner targets flat on an eligible completed bar after the buy is fully
+filled and its post-fill P&L is confirmed. Success requires matching fills and
+USD commissions for both orders, both post-fill P&L confirmations, a clear
+reconciliation, and flat holdings. The harness makes one attempt per leg. It
+leaves order failures and missed exits for explicit operator review.
+
+Shutdown uses a separate cancellation grace to reconcile and cancel only
+this run's orders confirmed open on client 276. It rechecks account holdings
+after the cancellation attempt. The unique, private JSON file under
+`charts/paper/round-trips/` records the run ID, its order evidence, cleanup
+issues, and the remaining AAPL share count or `unknown`. Use `--output-dir`
+to select another evidence directory. Keep the strategy journal for recovery.
 
 ## Cash account versus margin account without borrowing
 
@@ -95,8 +129,37 @@ The inspection path does not open a strategy feed or submit orders. Restore keep
 instrument identity, ownership, original caps and consumed order count. Resume
 requires fresh reconciliation and risk evidence and skips paused candles.
 A later trading date additionally requires `--new-session --execute`; review the
-new daily baseline and retained lifetime order budget first. This is explicit
-session recovery, not automatic broker reconnection or blind order replay.
+new daily baseline and retained lifetime order budget first.
+
+### Reconnect after a disconnect
+
+Stop the old runner and close its broker before opening a replacement session.
+Use the same profile, journal, broker client ID and exact run ID. For a custom
+Python callback, supply the same strategy definition via `strategy=...`.
+
+```python
+from pyibquant.trading.profile import PaperProfile
+from pyibquant.trading.recovery import recover_runner
+
+profile = PaperProfile.load("examples/paper_aapl.json")
+with recover_runner(profile, run_id, attempts=3, timeout=20) as restored:
+    print(restored.run_id, restored.status)  # paused
+    print(restored.broker.strategy_ledger(restored.run_id))
+```
+
+The helper pins the account to the saved checkpoint. It retries transient
+connection or download failures with a fresh session after 1, 2, 4 and 8 seconds
+as needed. The default is three attempts, with a maximum of five. The timeout
+applies to each broker wait, so a whole attempt can take longer. A conflicting
+identity, unresolved order or execution discrepancy ends recovery. Review the
+journal and broker evidence before another attempt.
+
+The default connection is read-only. To resume a saved execution run, explicitly
+pass `execute=True`, obtain a fresh feed for the same instrument, and call
+`restored.resume(series)` inside the block after review. A later date requires
+`new_session=True`. No paused decisions or orders are replayed. The caller's
+block runs at most once. Exiting closes the replacement connection and stops
+any resumed runner. Working orders can still fill.
 
 ## Pausing, stopping and explicit exits
 
@@ -113,7 +176,12 @@ python examples/paper_flatten.py --profile examples/paper_aapl.json --run-id RUN
 python examples/paper_flatten.py --profile examples/paper_aapl.json --run-id RUN_ID --execute
 ```
 
-Foreign/mixed holdings, stale prices or ownership mismatches block the exit.
+These commands support runs that restore without a strategy callback. For
+callback runs, restore in Python with the matching `strategy=` and inspect
+`flatten_plan()` first. A journal-wide stop blocks new orders, including exits.
+Review [order controls](PAPER_TRADING.md#order-controls) before considering a rearm.
+
+Foreign or mixed holdings, stale prices or ownership mismatches block the exit.
 Inspect terminal state, fills, fees and a fresh account snapshot afterward. An
 exit attempt may remain unfilled; it does not guarantee liquidation.
 
@@ -155,8 +223,10 @@ python examples/paper_option_strategy.py --help
 python examples/paper_option_check.py --help
 ```
 
-Supply `--expiry`, `--strike`, `--right` and, for the strategy example,
-`--entry-when above_sma` or `below_sma`. Omitting `--execute` observes/inspects.
+For a new run, supply `--expiry`, `--strike` and `--right`. In the strategy
+example, choose an [entry rule](PAPER_TRADING.md#runner-configuration-and-lifecycle)
+with `--entry-when` (for example, `breakout_up`). Omit that flag when the
+profile supplies a strategy. Both examples default to observation.
 Explicit execution uses one long contract, its actual multiplier and the same
 funding, ownership, session and restart controls. Option limits are premiums per
 unit; full notional includes quantity and multiplier. Choose caps appropriate to

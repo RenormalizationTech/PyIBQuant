@@ -74,8 +74,8 @@ restriction and the `github-pages` environment controls when changing it.
 
 ## Theme and layout
 
-`mkdocs.yml` selects the Material theme. `navigation.sections` groups the API
-reference in the left sidebar, and `navigation.expand` keeps its pages visible.
+`mkdocs.yml` selects the Material theme. `navigation.sections` groups guides by task and keeps the API
+reference together in the left sidebar, and `navigation.expand` keeps its pages visible.
 Horizontal navigation tabs are intentionally disabled. The page table of contents
 remains separate on the right on wide screens. Search and the mobile menu remain
 in the compact header.

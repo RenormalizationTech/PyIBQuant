@@ -1,5 +1,6 @@
-include LICENSE README.md CHANGELOG.md CONTRIBUTING.md HANDOFF.md PROJECT_PLAN.md TODO.md mkdocs.yml
+include LICENSE README.md CHANGELOG.md CONTRIBUTING.md mkdocs.yml
 recursive-include docs *.md *.css
+recursive-include src/pyibquant/visualization *.html *.css *.js
 recursive-include examples *.py
 include examples/paper_aapl.json
 recursive-include tests *.py

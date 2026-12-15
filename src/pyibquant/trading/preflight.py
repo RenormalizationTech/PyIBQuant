@@ -3,12 +3,58 @@
 from __future__ import annotations
 
 import os
+from dataclasses import asdict
 from datetime import UTC, datetime
 from importlib import import_module
+from pathlib import Path
 from typing import Any
 
-from ..broker import PaperBroker, mask_account_data, money
+from ..broker import TERMINAL_ORDER_STATES, BrokerError, PaperBroker, mask_account_data, money
+from .journal import Journal
+from .offline import load_account
 from .profile import PaperProfile
+from .risk import account_risk, order_risk_reason
+
+
+def paper_status(
+    journal: str | Path, *, account: str | None = None, run_id: str | None = None,
+) -> dict[str, Any]:
+    """Inspect journaled risk and runs without a socket or fresh account claims."""
+    events, snapshot = load_account(journal, account=account)
+    risk = account_risk(events)
+    runs = {}
+    for event in events:
+        if event["kind"] != "runner_checkpoint":
+            continue
+        checkpoint = event["payload"]
+        identity = checkpoint["run_id"]
+        runs[identity] = dict(
+            run_id=identity, symbol=checkpoint["symbol"], recorded_status=checkpoint["status"],
+            reason=checkpoint["reason"], last_seen=checkpoint["last_seen"],
+            orders=checkpoint.get("orders", 0),
+            strategy=({key: checkpoint["strategy"][key] for key in ("name", "version")}
+                      if checkpoint.get("strategy") else None),
+        )
+    if run_id is not None and run_id not in runs:
+        raise BrokerError("No checkpoint for the selected run ID")
+    intents: dict[str, set[tuple[int | None, int]]] = {}
+    for event in events:
+        if event["kind"] == "intent":
+            payload = event["payload"]
+            intents.setdefault(payload.get("tag", ""), set()).add(
+                (payload.get("client_id"), payload["order_id"]),
+            )
+    for identity, run in runs.items():
+        run["orders"] = max(run["orders"], len(intents.get(identity, ())))
+    return mask_account_data(dict(
+        connected=False, order_transmission=False, account=snapshot.account,
+        risk=risk, blocked_reason=order_risk_reason(risk),
+        last_recorded_event=events[-1]["received_at"],
+        unresolved_orders=sum(o.get("status") not in TERMINAL_ORDER_STATES
+                              for o in snapshot.orders),
+        execution_issues=list(snapshot.execution_issues),
+        runs=list(runs.values()) if run_id is None else [runs[run_id]],
+    ), snapshot.account)
 
 
 def check_profile(profile: PaperProfile, *, connect: bool = False) -> dict[str, Any]:
@@ -58,6 +104,28 @@ def check_profile(profile: PaperProfile, *, connect: bool = False) -> dict[str, 
             else "No automatic cancellation or flatten on stop"
         ),
     )
+    if profile.journal.is_file():
+        source = Journal(profile.journal, readonly=True)
+        try:
+            events = source.events(profile.account)
+        finally:
+            source.close()
+        accounts = {e["account"] for e in events}
+        if len(accounts) == 1:
+            risk = account_risk(events)
+            reason = order_risk_reason(risk)
+            limits = profile.account_limits()
+            if limits is not None and any(e["kind"] == "account_limits" for e in events):
+                if asdict(limits) != risk["limits"]:
+                    reason = "Profile account limits differ from the durable journal policy"
+            selected = next(iter(accounts))
+            report["risk"] = mask_account_data(risk, selected)
+            checks.append(dict(name="Journal order controls", status="fail" if reason else "pass",
+                               detail=mask_account_data(reason or "No recorded account block",
+                                                        selected)))
+        elif len(accounts) > 1:
+            checks.append(dict(name="Journal order controls", status="fail",
+                               detail="Select one paper account for this journal"))
     if connect and all(c["status"] == "pass" for c in checks):
         try:
             with PaperBroker.ibkr(**profile.broker_options(preflight=True)) as broker:
@@ -77,7 +145,8 @@ def check_profile(profile: PaperProfile, *, connect: bool = False) -> dict[str, 
                         status="pass" if recovery.clear else "fail",
                         detail=f"{len(recovery.working_orders)} tracked working, "
                         f"{len(recovery.missing_orders)} missing, "
-                        f"{len(recovery.foreign_orders)} foreign working",
+                        f"{len(recovery.foreign_orders)} foreign working, "
+                        f"{len(recovery.execution_issues)} execution conflicts",
                     )
                 )
                 funding = broker.funding()

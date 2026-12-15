@@ -6,9 +6,14 @@ from collections import deque
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .ledger import contract_multiplier, strategy_ledger
+
+if TYPE_CHECKING:
+    from ..broker import AccountSnapshot
+
+UNRECONCILED_PAPER = "Paper executions do not reconcile. Paper totals are unavailable."
 
 
 def valuation(
@@ -16,6 +21,8 @@ def valuation(
     orders: tuple[Mapping[str, Any], ...],
     executions: tuple[Mapping[str, Any], ...],
     marks: dict[int, dict[str, Any]],
+    *,
+    execution_issues: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     from ..broker import money
 
@@ -26,7 +33,7 @@ def valuation(
     multipliers: dict[int, Decimal] = {}
     realized, realized_fees = Decimal(0), Decimal(0)
     realized_known = True
-    issues = list(ledger.issues)
+    issues = [*ledger.issues, *execution_issues]
     for e in fills:
         q, price = money(e.get("quantity")), money(e.get("price"))
         if q is None or q <= 0 or price is None or price <= 0 or "con_id" not in e:
@@ -99,8 +106,8 @@ def valuation(
         positions=holdings,
         order_count=len(keys),
         execution_count=ledger.execution_count,
-        cash_flow=str(ledger.cash_flow),
-        commissions=number(ledger.commissions),
+        cash_flow=None if execution_issues else str(ledger.cash_flow),
+        commissions=None if execution_issues else number(ledger.commissions),
         gross_realized=number(realized if complete else None),
         realized_pnl=number(realized - realized_fees if complete and realized_known else None),
         unrealized_pnl=number(
@@ -118,7 +125,9 @@ def number(value: Decimal | None) -> str | None:
     return str(value) if value is not None else None
 
 
-def run_reports(events: list[dict[str, Any]], snapshot: Any) -> list[dict[str, Any]]:
+def run_reports(
+    events: list[dict[str, Any]], snapshot: AccountSnapshot,
+) -> list[dict[str, Any]]:
     """Reconstruct each run without assigning account-wide P&L or manual trades to it."""
     from ..broker import money
 
@@ -151,7 +160,16 @@ def run_reports(events: list[dict[str, Any]], snapshot: Any) -> list[dict[str, A
                 checkpoint_version=p.get("version"),
                 status=p.get("status", "unknown"),
                 reason=p.get("reason", ""),
+                instrument_id=p.get("instrument_id"),
+                execution=p.get("execution", {}),
+                strategy=p.get("strategy"),
+                last_seen=p.get("last_seen"),
+                orders_used=p.get("orders"),
             )
+        elif kind == "signal":
+            row["last_signal"] = {
+                key: p.get(key) for key in ("bar_time", "target", "close", "bid", "ask")
+            }
         elif kind in {"runner_pause", "runner_stop", "runner_resume"}:
             row.update(
                 status={
@@ -204,7 +222,9 @@ def run_reports(events: list[dict[str, Any]], snapshot: Any) -> list[dict[str, A
                 observed = [f for f in history if (f.get("client_id"), f.get("order_id")) == key]
                 total = sum((money(f.get("quantity")) or Decimal(0) for f in observed), Decimal(0))
                 past_orders.append({**order, "filled": str(total)})
-            value = valuation(tag, tuple(past_orders), history, marks)
+            value = valuation(
+                tag, tuple(past_orders), history, marks, execution_issues=snapshot.execution_issues,
+            )
             net = money(value["net_pnl"])
             if net is not None:
                 peak = max(peak, net)
@@ -217,7 +237,7 @@ def run_reports(events: list[dict[str, Any]], snapshot: Any) -> list[dict[str, A
                     net=value["net_pnl"],
                     realized=value["realized_pnl"],
                     exposure=value["gross_exposure"],
-                    drawdown=str(drawdown),
+                    drawdown=None if snapshot.execution_issues else str(drawdown),
                 )
             )
             gap = False
@@ -227,11 +247,12 @@ def run_reports(events: list[dict[str, Any]], snapshot: Any) -> list[dict[str, A
                     price=position["market_price"],
                     time=position.get("mark_received_at", position.get("received_at")),
                 )
-        run.update(valuation(tag, orders, fills, marks))
+        run.update(valuation(tag, orders, fills, marks, execution_issues=snapshot.execution_issues))
         run["mode"] = "observation" if run["config"].get("dry_run", True) else "paper execution"
         run.update(
             points=points,
-            observed_drawdown=str(drawdown),
+            execution_issues=list(snapshot.execution_issues),
+            observed_drawdown=None if snapshot.execution_issues else str(drawdown),
             orders=[{k: v for k, v in o.items() if k != "account"} for o in orders],
             executions=[{k: v for k, v in f.items() if k != "account"} for f in fills],
         )

@@ -30,11 +30,21 @@ def main():
             ),
         )
         page.goto(path.as_uri())
-        page.locator("#cards .card b").first.wait_for()
-        assert page.locator("canvas").count() == 5
-        assert page.locator("#positions table").count() == 1
-        assert page.locator("#cards .card").count() == 9
-        assert page.locator("#run-cards .card").count() == 6
+        page.locator("#overview-metrics .kpi dd").first.wait_for()
+        assert page.locator("#overview-metrics .kpi").count() == 4
+        assert page.get_by_role("heading", name="Session summary").is_visible()
+        assert page.locator("canvas").count() == 1
+        page.emulate_media(media="print")
+        assert page.get_by_role("heading", name="Session summary").is_visible()
+        assert not page.locator("#portfolio-details").is_visible()
+        page.emulate_media(media="screen")
+        page.get_by_text("Show full report", exact=True).click()
+        page.locator("#positions").wait_for()
+        assert page.locator("#fields").is_visible()
+        page.emulate_media(media="print")
+        assert page.locator("#fields").is_visible()
+        assert not page.get_by_text("Hide full report", exact=True).is_visible()
+        page.emulate_media(media="screen")
         options = page.locator("#run-select option").count()
         if options:
             page.select_option("#run-select", index=0)
@@ -43,13 +53,14 @@ def main():
             page.locator("section").filter(has=page.locator("#run-select")).screenshot(
                 path=str(output / "strategy-runs-desktop.png")
             )
-        page.set_viewport_size({"width": 700, "height": 900})
+        page.set_viewport_size({"width": 390, "height": 844})
+        assert page.locator("main").evaluate("el => el.scrollWidth <= el.clientWidth")
         page.screenshot(path=str(output / "account-mobile.png"), full_page=True)
         page.set_viewport_size({"width": 1280, "height": 950})
         page.screenshot(path=str(output / "account-desktop.png"), full_page=True)
         assert not errors, errors
         browser.close()
-    print("PASS: account/run cards, five canvases, run selection, resizing and no JS errors")
+    print("PASS: standalone summary, full report, run selection, mobile width and no JS errors")
 
 
 if __name__ == "__main__":

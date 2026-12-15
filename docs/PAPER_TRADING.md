@@ -23,7 +23,7 @@ Import: `from pyibquant import PaperBroker`.
 PaperBroker.ibkr(*, journal="charts/paper/account.sqlite3", account=None,
                  host="127.0.0.1", port=7497, client_id=272, timeout=20,
                  readonly=True, paper_confirmed=False, max_order_value=500,
-                 max_quantity=1, settlement_policy=None)
+                 max_quantity=1, settlement_policy=None, account_limits=None)
 ```
 
 | Argument | Meaning |
@@ -38,6 +38,7 @@ PaperBroker.ibkr(*, journal="charts/paper/account.sqlite3", account=None,
 | `max_order_value: float` | Positive USD per-order notional cap for bounded limit orders. Option notional includes the actual multiplier. |
 | `max_quantity: int` | Positive whole quantity cap, shares or contracts. |
 | `settlement_policy: SettlementPolicy \| None` | Bounded local cash-release policy; None uses the versioned default. An existing journal retains its policy and rejects incompatible replacements. |
+| `account_limits: AccountLimits \| None` | Daily order count and notional limits shared by the account in this journal. |
 
 Returns a synchronized broker, waiting for account, summary, positions, open-order
 and execution callbacks. Missing download stages fail explicitly. Use a context
@@ -111,6 +112,15 @@ fee completeness. `.to_dict()` exports strings for Decimal amounts. Realized P&L
 is reported only for a complete flat ledger with known fees; it does not mark
 open holdings to market. Example: `print(broker.strategy_ledger("my-study").to_dict())`.
 
+### Order controls
+
+- `broker.account_risk()` reports the account stop and daily budgets.
+- `broker.halt_orders(reason)` blocks new submissions for this account in
+  the journal, including flatten orders. It leaves working orders and holdings intact.
+- `broker.rearm_orders(reason)` requires an execution-enabled paper broker
+  and fresh reconciliation. Review the stop cause, open orders and positions
+  first. Rearming preserves daily budgets.
+
 ## Experimental order methods
 
 These calls require a broker opened with `readonly=False, paper_confirmed=True`
@@ -182,19 +192,27 @@ from pyibquant.trading.runner import EquityRunner, RunnerConfig
 from pyibquant.trading.option_runner import OptionRunner
 ```
 
-### `RunnerConfig(symbol, window=20, quantity=1, dry_run=True, max_orders=4, max_session_loss=25, max_data_age=15)`
+### RunnerConfig
+
+```text
+RunnerConfig(symbol, window=20, quantity=1, dry_run=True, max_orders=4,
+             max_session_loss=25, max_data_age=15, max_spread_bps=None,
+             max_limit_price=None)
+```
 
 | Field | Meaning |
 |---|---|
 | `symbol` | Uppercase alphanumeric underlying equity symbol. |
-| `window` | Positive integer SMA length in completed one-minute candles. |
+| `window` | Positive lookback length in completed one-minute candles. |
 | `quantity` | Positive whole target shares; exactly one contract for OptionRunner. |
 | `dry_run` | Default True observes signals without sending orders. |
 | `max_orders` | Positive total order-intent budget for the run, retained on restore. |
 | `max_session_loss` | Positive USD account session-loss limit relative to validated baseline; not a guaranteed maximum realized loss. |
 | `max_data_age` | Positive maximum age in seconds for data freshness checks. |
+| `max_spread_bps` | Optional maximum bid–ask spread in basis points. |
+| `max_limit_price` | Optional ceiling on the limit price per unit, including exits. |
 
-`EquityRunner(broker, config)` uses above-SMA targets on a separately owned live
+`EquityRunner(broker, config, *, strategy=None)` defaults to above-SMA targets on a separately owned live
 one-minute series. Warmup history never itself triggers an order; subsequent live
 candles witness completion. Quote identity/freshness, sessions, risk, funding and
 ownership are checked. Public state includes `run_id`, `status`, `reason`,
@@ -210,7 +228,7 @@ ownership are checked. Public state includes `run_id`, `status`, `reason`,
 | `cancel_owned_orders(*, timeout=35) -> tuple[Mapping, ...]` | Cancel/wait only this run's pending owned orders. Does not sell fills. |
 | `flatten_plan(series, quote, *, at=None) -> dict` | Read-only preview for a previously started execution run of an exact run-owned exit. Does not change checkpoint or send/cancel. |
 | `flatten(series, quote, *, at=None) -> int \| None` | Explicit execution action: pause and submit a bounded owned-position SELL, if eligible. Wait/reconcile separately. |
-| `EquityRunner.restore(broker, run_id) -> EquityRunner` | Load exact durable checkpoint in paused state; dispatch option checkpoints to OptionRunner. Retain original ownership, limits, order count and baseline. Does not start feed or execute. |
+| `EquityRunner.restore(broker, run_id, *, strategy=None) -> EquityRunner` | Load exact durable checkpoint in paused state; dispatch option checkpoints to OptionRunner. Retain original ownership, limits, order count and baseline. Does not start feed or execute. |
 
 **Paper observation example**, needing fresh live data permissions and a ready
 paper account. The bounded wait only demonstrates driving `step`; it may produce
@@ -236,27 +254,62 @@ with PaperBroker.ibkr() as broker, Market.ibkr(client_id=71) as market:
         runner.stop()
 ```
 
-### `OptionRunner(broker, config, selector, *, entry_when="above_sma", premium_grid=Decimal(".05"))`
+### `OptionRunner(broker, config, selector, *, entry_when=None, premium_grid=Decimal(".05"), strategy=None, limits=PremiumLimits())`
 
 `broker`/`config` as above; `selector` must be one Option on config's underlying.
-`entry_when` is `above_sma` or `below_sma`; choosing a put does not invert it.
+Choose one underlying signal. Each completed one-minute window produces a target
+of one contract when the condition holds and zero otherwise. The next window
+can reverse that decision. Calls and puts use the same rule.
+
+| `entry_when` | Condition on completed underlying closes |
+|---|---|
+| `above_sma` (default), `below_sma` | Last close strictly above or below the window mean. |
+| `breakout_up`, `breakout_down` | Last close strictly above all earlier closes in the window or below all of them. |
+| `rebound_low`, `reversal_high` | Penultimate close strictly below or above all prior closes, followed by a move in the opposite direction. |
+
+Breakout and reversal rules require a window of at least three. For custom logic
+pass a `CompletedBarStrategy` as `strategy` and omit `entry_when`. The callback
+sees completed underlying bars and returns a whole target of zero or one.
+Supply the matching strategy to `EquityRunner.restore(..., strategy=strategy)`
+to recover callback state. The runner retains the original option identity.
+
+`PremiumLimits` uses positive Decimal amounts in USD per quoted unit. At each
+eligible decision, a fresh option bid at or below `exit_below` or at or above
+`exit_above` overrides the target to zero. This can block an entry or request
+a sale of the run's reconciled holding. After a premium exit, the target stays
+flat across price changes and restarts until the underlying strategy signals
+zero. A later long signal with an in-range bid can then request a new entry.
+Version 2 option checkpoints with premium exits require the same reset on restore
+because they lack a saved exit flag.
+These are sampled conditions. They place no resting stop, guarantee no fill
+and remain subject to all execution checks. A rounded buy limit above
+`max_entry` pauses execution. Sell limits are independent of that ceiling.
+All three settings default to disabled and persist on restore.
+The paper option example accepts `--entry-when`, `--exit-below`,
+`--exit-above` and `--max-entry` for new runs. Profiles with a built-in
+`strategy` supply the callback directly. Omit `--entry-when` for those profiles
+and reuse the same strategy settings on restore.
+
 `premium_grid` is a positive finite Decimal price grid, default five cents for
 paper-fill behavior; actual broker tick rules still apply. Multiplier-based order
 caps apply. Lifecycle methods are inherited, but `series` remains the live
 underlying and `quote` must be the **selected option's** quote. No automatic expiry
-selection, rolling, exercise, assignment or arbitrary signal callback.
+selection, rolling, exercise or assignment.
 
 ```python
 from datetime import date
 from decimal import Decimal
 from pyibquant import Option
-from pyibquant.trading.option_runner import OptionRunner
+from pyibquant.trading.option_runner import OptionRunner, PremiumLimits
 from pyibquant.trading.runner import RunnerConfig
 
 # Within an open PaperBroker context; creates an observing runner, not an order.
-# selector = Option("AAPL", date(2026, 11, 20), 365, "C")
+# Choose a listed, unexpired contract before starting.
+# selector = Option("AAPL", date(2027, 11, 19), 365, "C")
+# limits = PremiumLimits(exit_below=Decimal("2"), exit_above=Decimal("4"),
+#                        max_entry=Decimal("3.50"))
 # runner = OptionRunner(broker, RunnerConfig("AAPL"), selector,
-#                       entry_when="above_sma", premium_grid=Decimal(".05"))
+#                       entry_when="breakout_up", limits=limits)
 ```
 
 Use `EquityRunner.restore()` for persisted runs; the lower-level option execution
@@ -270,6 +323,9 @@ execution from a file. See [the shipped profile](https://github.com/Renormalizat
 
 | Fields (defaults) | Meaning |
 |---|---|
+| `strategy=None` | Optional [built-in strategy settings](PROGRAMMABLE_PAPER.md#configure-a-built-in-paper-strategy). Reuse them on restore. |
+| `max_spread_bps=None`, `max_limit_price=None` | Optional runner price checks, including exits. |
+| `max_daily_orders=None`, `max_daily_notional=None` | Optional daily account budgets in orders and USD for the shared journal. |
 | `version=1`, `symbol="AAPL"`, `host="127.0.0.1"`, `port=7497`, `account=None` | Schema, underlying and paper connection selection. |
 | `broker_client_id=276`, `market_client_id=277`, `preflight_client_id=288` | Three distinct positive connection identities. |
 | `journal=Path("charts/paper/strategy.sqlite3")` | Durable SQLite location. Python constructor requires Path. JSON loader resolves relative paths against the profile file. |

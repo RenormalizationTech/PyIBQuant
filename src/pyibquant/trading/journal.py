@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -54,13 +55,25 @@ class Journal:
             )
             return int(cursor.lastrowid or 0)
 
-    def events(self, account: str | None = None) -> list[dict[str, Any]]:
+    def events(
+        self, account: str | None = None, *, kinds: Iterable[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        filters = []
+        parameters: list[str] = []
+        if account is not None:
+            filters.append("account=?")
+            parameters.append(account)
+        if kinds is not None:
+            selected = sorted(set(kinds))
+            if not selected:
+                return []
+            filters.append("kind IN (" + ", ".join("?" for _ in selected) + ")")
+            parameters.extend(selected)
         with self.lock:
             query = "SELECT sequence,session,account,received_at,kind,payload FROM events"
-            rows = self.db.execute(
-                query + (" WHERE account=?" if account else "") + " ORDER BY sequence",
-                (account,) if account else (),
-            ).fetchall()
+            if filters:
+                query += " WHERE " + " AND ".join(filters)
+            rows = self.db.execute(query + " ORDER BY sequence", parameters).fetchall()
         return [
             dict(
                 sequence=r[0],

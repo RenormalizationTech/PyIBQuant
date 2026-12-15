@@ -5,17 +5,19 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_DOWN, ROUND_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_UP, Decimal, InvalidOperation
 from threading import RLock
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
 from ..bars import BarSeries
-from ..broker import AccountSnapshot, BrokerError, PaperBroker, money
+from ..broker import AccountSnapshot, BrokerError, OrderCheck, PaperBroker, money
 from ..quotes import Quote
 from ..research import above_sma
+from ..strategy import CompletedBarStrategy
 from .checkpoint import RunLease
+from .risk import order_risk_reason
 
 
 @dataclass(frozen=True)
@@ -27,6 +29,8 @@ class RunnerConfig:
     max_orders: int = 4
     max_session_loss: float = 25
     max_data_age: float = 15
+    max_spread_bps: float | None = None
+    max_limit_price: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.dry_run, bool):
@@ -45,6 +49,17 @@ class RunnerConfig:
             parsed = money(limit)
             if parsed is None or parsed <= 0 or isinstance(limit, bool):
                 raise ValueError("Loss limit and data age must be positive and finite")
+        for cap in (self.max_spread_bps, self.max_limit_price):
+            if cap is not None and (
+                type(cap) not in (int, float) or (money(cap) or 0) <= 0
+            ):
+                raise ValueError("Spread and limit price caps must be positive and finite")
+
+
+class _LateLossLimit(BrokerError):
+    def __init__(self, pnl: Decimal) -> None:
+        super().__init__("Account session-loss limit reached during broker submission checks")
+        self.pnl = pnl
 
 
 class EquityRunner:
@@ -55,10 +70,15 @@ class EquityRunner:
     No synthetic fills or strategy P&L are inferred from observed signals.
     """
 
-    def __init__(self, broker: PaperBroker, config: RunnerConfig) -> None:
+    def __init__(
+        self, broker: PaperBroker, config: RunnerConfig, *,
+        strategy: CompletedBarStrategy | None = None,
+    ) -> None:
         if config.quantity > broker.max_quantity:
             raise BrokerError("Target quantity exceeds configured broker limit")
         self.broker, self.config = broker, config
+        self._strategy = strategy
+        self._strategy_state = strategy.new_state() if strategy is not None else {}
         self.run_id = uuid4().hex
         self.status = "stopped"
         self.reason = ""
@@ -99,29 +119,98 @@ class EquityRunner:
         return price * quantity
 
     def _submit_order(self, side: str, quantity: int, price: Decimal, quote: Quote,
-                      *, key: str) -> int:
+                      *, key: str, check: OrderCheck) -> int:
         return self.broker.submit_limit(self.config.symbol, side, quantity, float(price),
-                                        tag=self.run_id, key=key)
+                                        tag=self.run_id, key=key, _check=check)
+
+    def _order_check(
+        self, series: BarSeries, quote: Quote, expected: Decimal, at: datetime | None, *,
+        boundary: datetime | None = None,
+    ) -> OrderCheck:
+        """Recheck the decision after the broker's blocking account/contract requests."""
+        def check(con_id: int) -> None:
+            checked = at or datetime.now(UTC)
+            self._check_lifecycle(checked)
+            if con_id != self.trade_instrument_id or not self._quote_matches(quote):
+                raise BrokerError("Resolved order contract changed before submission")
+            receipts = dict(quote.field_received_at)
+            if not all(k in receipts and 0 <= (checked - receipts[k]).total_seconds()
+                       <= self.config.max_data_age for k in ("bid", "ask")):
+                raise BrokerError("Quote became stale before broker submission")
+            if not any(s["regular"] and s["start"] <= checked.timestamp() < s["end"]
+                       for s in series.sessions):
+                raise BrokerError("Regular session ended before broker submission")
+            if boundary is not None:
+                with series._lock:
+                    live = series.last_live_update
+                    if (series.error or series.connection_state != "subscribed" or live is None
+                        or not 0 <= (checked - live).total_seconds() <= self.config.max_data_age
+                        or not 0 <= (checked - boundary).total_seconds() <= 30):
+                        raise BrokerError("Bar feed became stale before broker submission")
+            snap = self.broker.snapshot()
+            if boundary is not None:
+                pnl = self._fresh_pnl(snap, checked)
+                if pnl is None or self._pnl_baseline is None:
+                    raise BrokerError("Broker P&L became stale before submission")
+                if self._loss_breached(pnl):
+                    raise _LateLossLimit(pnl)
+            selected = [money(p.get("quantity")) for p in snap.positions
+                        if p.get("con_id") == con_id]
+            ledger = self.broker.strategy_ledger(self.run_id)
+            if (any(q is None for q in selected)
+                or sum((q for q in selected if q is not None), Decimal(0)) != expected
+                or not ledger.complete or dict(ledger.positions).get(con_id, 0) != expected):
+                raise BrokerError("Account holdings changed before broker submission")
+
+        return check
 
     def _target(self, closes: list[float]) -> int:
         return self.config.quantity if above_sma(closes, self.config.window)[-1] else 0
+
+    def _adjust_target(self, target: int, quote: Quote) -> int:
+        """Apply instrument-specific exits before recording the completed-bar decision."""
+        return target
 
     def _require_execution(self) -> None:
         if not self.config.dry_run and self.broker.readonly:
             raise BrokerError("Execution runner requires an explicitly enabled paper broker")
 
+    def _account_order_reason(self) -> str | None:
+        return None if self.config.dry_run else order_risk_reason(self.broker.account_risk())
+
+    def _check_spread(self, quote: Quote) -> None:
+        bid, ask = money(quote.bid), money(quote.ask)
+        if bid is None or ask is None or not 0 < bid <= ask:
+            raise BrokerError("Invalid executable bid/ask")
+        cap = self.config.max_spread_bps
+        if cap is not None and (ask - bid) * 20000 > Decimal(str(cap)) * (ask + bid):
+            raise BrokerError("Quote spread exceeds the configured basis-point cap")
+
+    def _checked_price(self, quote: Quote, side: str) -> Decimal:
+        self._check_spread(quote)
+        try:
+            price = self._limit_price(quote, side)
+        except InvalidOperation as exc:
+            raise BrokerError("Executable price cannot be rounded to the required tick") from exc
+        cap = self.config.max_limit_price
+        if price <= 0 or (cap is not None and price > Decimal(str(cap))):
+            raise BrokerError("Executable limit price exceeds the configured price bounds")
+        return price
+
     def _intent_count(self) -> int:
         identities = {
             (e["payload"].get("client_id"), e["payload"].get("order_id"))
-            for e in self.broker.journal.events(self.broker.account)
-            if e["kind"] == "intent" and e["payload"].get("tag") == self.run_id
+            for e in self.broker.journal.events(self.broker.account, kinds={"intent"})
+            if e["payload"].get("tag") == self.run_id
         }
         return len(identities)
 
     def _check_restored_state(self) -> None:
         if self._restored_checkpoint is None:
             return
-        events = self.broker.journal.events(self.broker.account)
+        events = self.broker.journal.events(
+            self.broker.account, kinds={"runner_checkpoint", "intent"},
+        )
         latest = [
             e
             for e in events
@@ -149,6 +238,8 @@ class EquityRunner:
             "runner_checkpoint",
             version=1,
             execution=self._execution_checkpoint(),
+            strategy=self._strategy.identity() if self._strategy is not None else None,
+            strategy_state=self._strategy_state,
             config=asdict(self.config),
             instrument_id=self._instrument_id,
             day=self._day,
@@ -162,7 +253,9 @@ class EquityRunner:
         )
 
     @classmethod
-    def restore(cls, broker: PaperBroker, run_id: str) -> EquityRunner:
+    def restore(
+        cls, broker: PaperBroker, run_id: str, *, strategy: CompletedBarStrategy | None = None,
+    ) -> EquityRunner:
         """Restore identity/configuration/risk limits, paused, without any API requests.
 
         Holdings come from durable executions, never a checkpoint position guess.
@@ -176,7 +269,7 @@ class EquityRunner:
             or any(c not in "0123456789abcdef" for c in run_id)
         ):
             raise ValueError("Use the exact 32-character run ID from the journal")
-        events = broker.journal.events(broker.account)
+        events = broker.journal.events(broker.account, kinds={"runner_checkpoint"})
         checkpoints = [
             e
             for e in events
@@ -215,15 +308,26 @@ class EquityRunner:
         execution = p.get("execution", {"kind": "equity"})
         if not isinstance(execution, dict):
             raise BrokerError("Invalid runner execution checkpoint")
+        identity = p.get("strategy")
+        matches = (identity is None if strategy is None
+                   else isinstance(identity, dict) and strategy.matches_identity(identity))
+        if not matches:
+            raise BrokerError("Supply the strategy matching the persisted identity and settings")
         runner: EquityRunner
         if execution.get("kind") == "option":
             from .option_runner import OptionRunner
 
-            runner = OptionRunner.from_execution_checkpoint(broker, config, execution)
+            runner = OptionRunner.from_execution_checkpoint(
+                broker, config, execution, strategy=strategy,
+            )
         elif execution.get("kind") == "equity":
-            runner = EquityRunner(broker, config)
+            runner = EquityRunner(broker, config, strategy=strategy)
         else:
             raise BrokerError("Unsupported runner execution checkpoint")
+        try:
+            runner._strategy_state = CompletedBarStrategy.copy_state(p.get("strategy_state", {}))
+        except ValueError as exc:
+            raise BrokerError(f"Invalid strategy state checkpoint: {exc}") from exc
         runner.run_id, runner._seen, runner._day = run_id, seen, day
         runner._instrument_id, runner._pnl_baseline = instrument_id, baseline
         runner._order_cap, runner._quantity_cap = cap, quantity_cap
@@ -273,6 +377,11 @@ class EquityRunner:
             )
         return snapshot, at
 
+    def _loss_breached(self, pnl: Decimal) -> bool:
+        return self._pnl_baseline is not None and (
+            pnl - self._pnl_baseline <= -Decimal(str(self.config.max_session_loss))
+        )
+
     def _loss_reason(self, pnl: Decimal) -> str | None:
         assert self._pnl_baseline is not None
         change = pnl - self._pnl_baseline
@@ -284,11 +393,13 @@ class EquityRunner:
             change=str(change),
             limit=str(limit),
         )
-        if change <= -limit:
-            return (
+        if self._loss_breached(pnl):
+            reason = (
                 f"Account session-loss limit reached (change={change:.2f}, "
                 f"limit={limit:.2f}, baseline={self._pnl_baseline:.2f}, current={pnl:.2f})"
             )
+            self.broker.halt_orders(reason)
+            return reason
         return None
 
     def start(self, series: BarSeries, *, at: datetime | None = None) -> None:
@@ -298,6 +409,8 @@ class EquityRunner:
             self._require_execution()
             if self.status != "stopped" or self._seen is not None:
                 raise BrokerError("Runner already started; resume a paused run or create a new run")
+            if reason := self._account_order_reason():
+                raise BrokerError(reason)
             if at.utcoffset() is None:
                 raise ValueError("Runner clock must be timezone aware")
             if series.symbol != self.config.symbol or series.interval != "1min" or not series.live:
@@ -345,6 +458,8 @@ class EquityRunner:
     def pause(self, reason: str = "Paused by user") -> None:
         with self._lock:
             self.status, self.reason = "paused", reason
+            if self._restored_checkpoint is not None:
+                return
             self._log("runner_pause", reason=reason)
             if self._seen is not None:
                 self._checkpoint()
@@ -353,6 +468,8 @@ class EquityRunner:
         with self._lock:
             self.status, self.reason = "stopped", "Stopped by user"
             try:
+                if self._restored_checkpoint is not None:
+                    return
                 self._log("runner_stop")
                 if self._seen is not None:
                     self._checkpoint()
@@ -388,6 +505,8 @@ class EquityRunner:
                 raise BrokerError("New trading date requires explicit new_session=True")
             if new_session and not rollover:
                 raise BrokerError("A new session baseline requires a later trading date")
+            if reason := self._account_order_reason():
+                raise BrokerError(reason)
             if (
                 series.symbol != self.config.symbol
                 or series.instrument_id != self._instrument_id
@@ -449,8 +568,14 @@ class EquityRunner:
                     )
                 if rollover and ledger.commissions is None:
                     raise BrokerError("Confirm all recorded fees before changing session baseline")
+                awaiting_fill = report.snapshot.pnl.get("fill_pending")
+                if awaiting_fill and not self.broker.confirm_fill_pnl(
+                    at=None if real_clock else at, retry=True,
+                ):
+                    raise BrokerError("Resume needs fresh post-order holdings and portfolio marks")
                 risk, at = self._risk_snapshot(
-                    report.snapshot, at, real_clock=real_clock, force=rollover,
+                    self.broker.snapshot() if awaiting_fill else report.snapshot,
+                    at, real_clock=real_clock, force=rollover and not awaiting_fill,
                 )
                 pnl = self._fresh_pnl(risk, at)
                 if pnl is None or self._pnl_baseline is None:
@@ -486,6 +611,8 @@ class EquityRunner:
                 except Exception:
                     self._lease.release()
                     raise
+            if self.config.dry_run:
+                self._check_restored_state()
             if rollover:
                 # A daily loss baseline changes only after reconciliation, risk checks,
                 # lease acquisition and the original checkpoint/cap checks succeed.
@@ -573,7 +700,7 @@ class EquityRunner:
                 s["regular"] and s["start"] <= at.timestamp() < s["end"] for s in series.sessions
             ):
                 raise BrokerError("Flatten requires a provider-confirmed regular session")
-            price = self._limit_price(quote, "SELL")
+            price = self._checked_price(quote, "SELL")
             if owned > self._quantity_cap or self._notional(price, owned) > self._order_cap:
                 raise BrokerError("Restored run's order quantity/notional cap exceeded")
             return dict(
@@ -607,6 +734,7 @@ class EquityRunner:
             oid = self._submit_order(
                 "SELL", plan["quantity"], Decimal(plan["limit_price"]), quote,
                 key="flatten:" + uuid4().hex,
+                check=self._order_check(series, quote, Decimal(plan["quantity"]), at),
             )
             self._orders += 1
             self._log("runner_flatten", order_id=oid,
@@ -622,6 +750,9 @@ class EquityRunner:
                 return None
             if not self.config.dry_run and self.broker.readonly:
                 self.pause("Broker is read-only")
+                return None
+            if reason := self._account_order_reason():
+                self.pause(reason)
                 return None
             if at.utcoffset() is None:
                 raise ValueError("Runner clock must be timezone aware")
@@ -655,6 +786,32 @@ class EquityRunner:
             if day != self._day:
                 self.pause("New trading date: reconcile and start a new session baseline")
                 return None
+            if not self.config.dry_run and snap.pnl.get("fill_pending"):
+                try:
+                    confirmed = self.broker.confirm_fill_pnl(at=None if real_clock else at)
+                except BrokerError as exc:
+                    self.pause(str(exc))
+                    return None
+                if not confirmed:
+                    current = bars[-1].timestamp if bars else None
+                    if (
+                        isinstance(current, datetime) and self._seen is not None
+                        and current > self._seen
+                    ):
+                        self._seen = current
+                        self._log("signal_skipped", reason="Pending post-order P&L confirmation")
+                        self._checkpoint()
+                    return None
+                snap = self.broker.snapshot()
+                if real_clock:
+                    at = datetime.now(UTC)
+            current_pnl = self._fresh_pnl(snap, at)
+            if not self.config.dry_run and current_pnl is not None:
+                if self._loss_breached(current_pnl):
+                    reason = self._loss_reason(current_pnl)
+                    assert reason is not None
+                    self.pause(reason)
+                    return None
             age = (at - live_stamp).total_seconds() if live_stamp else None
             if age is None or not 0 <= age <= self.config.max_data_age:
                 self._log(
@@ -679,9 +836,10 @@ class EquityRunner:
             if self._seen is None or current <= self._seen:
                 return None
             previous = self._seen
-            self._seen = current  # Commit observation before evaluating strategy or submitting.
-            self._checkpoint()  # Durable candle cursor precedes every possible order intent.
-            if current - previous != timedelta(minutes=1) or (at - current).total_seconds() > 30:
+            self._seen = current
+            if current - previous != timedelta(minutes=1) or not (
+                0 <= (at - current).total_seconds() <= 30
+            ):
                 self.pause("Missed/stale candle boundary; no catch-up orders")
                 return None
             # Require provider regular-session evidence for both closed candle and decision time.
@@ -716,25 +874,49 @@ class EquityRunner:
                           max_data_age=self.config.max_data_age)
                 self.pause("Quote is stale, missing, delayed, frozen or crossed")
                 return None
-            completed = tuple(b for b in bars if b.timestamp < current)
-            if len(completed) < self.config.window or completed[-1].timestamp != previous:
+            try:
+                self._check_spread(quote)
+            except BrokerError as exc:
+                self.pause(str(exc))
+                return None
+            strategy = self._strategy
+            lookback = strategy.lookback if strategy is not None else self.config.window
+            trailing = bars[-lookback - 1:-1]  # Exclude the in-progress candle.
+            if len(trailing) < lookback or trailing[-1].timestamp != previous:
                 self.pause("Completed-bar history is incomplete")
                 return None
             # Require a contiguous trailing window; do not bridge overnight gaps.
-            trailing = completed[-self.config.window :]
             times = [b.timestamp for b in trailing if isinstance(b.timestamp, datetime)]
             if len(times) != len(trailing) or any(
                 times[i + 1] - times[i] != timedelta(minutes=1) for i in range(len(times) - 1)
             ):
-                self.pause("Gap in SMA warmup; wait for a complete contiguous window")
+                self.pause("Gap in strategy warmup; wait for a complete contiguous window")
                 return None
-            target = self._target([b.close for b in trailing])
+            try:
+                if strategy is None:
+                    target = self._target([b.close for b in trailing])
+                else:
+                    result = strategy.decide_target(
+                        self.config.symbol, current, trailing, self.config.quantity,
+                        self._strategy_state,
+                    )
+                    assert result is not None
+                    target, self._strategy_state = result
+            except Exception as exc:
+                self.pause(f"Strategy decision failed ({type(exc).__name__}): {exc}")
+                return None
+            try:
+                target = self._adjust_target(target, quote)
+            except BrokerError as exc:
+                self.pause(str(exc))
+                return None
+            self._checkpoint()  # Persist callback and exit state before any order intent.
             self._log(
                 "signal",
                 bar_time=previous.isoformat(),
                 target=target,
                 dry_run=self.config.dry_run,
-                close=completed[-1].close,
+                close=trailing[-1].close,
                 bid=quote.bid,
                 ask=quote.ask,
             )
@@ -804,7 +986,7 @@ class EquityRunner:
                 return None
             side = "BUY" if delta > 0 else "SELL"
             try:
-                price = self._limit_price(quote, side)
+                price = self._checked_price(quote, side)
                 notional = self._notional(price, abs(delta))
             except BrokerError as exc:
                 self.pause(str(exc))
@@ -815,8 +997,16 @@ class EquityRunner:
             try:
                 oid = self._submit_order(
                     side, int(abs(delta)), price, quote,
-                    key=self.run_id[:12] + ":" + str(int(previous.timestamp())),
+                    key=uuid5(UUID(self.run_id), str(int(previous.timestamp()))).hex,
+                    check=self._order_check(
+                        series, quote, held, None if real_clock else at, boundary=current,
+                    ),
                 )
+            except _LateLossLimit as exc:
+                reason = self._loss_reason(exc.pnl)
+                assert reason is not None
+                self.pause(reason)
+                return None
             except BrokerError as exc:
                 self.pause(str(exc))
                 return None

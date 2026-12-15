@@ -1,7 +1,14 @@
-# Developer handoff
+# Architecture and roadmap
 
-User workflows: [docs/README.md](docs/README.md).
-Development checks and packaging: [CONTRIBUTING.md](CONTRIBUTING.md).
+[User guides](../docs/README.md) · [Development checks](../CONTRIBUTING.md)
+
+## Design goals
+
+Download only the instruments and ranges an experiment needs. Preserve source
+metadata, settings and input fingerprints so another researcher can repeat it.
+Yahoo daily previews lack the provenance required for strict backtests.
+Keep strategy decisions independent of broker transport and make simulated
+execution costs explicit. Real-money execution is outside the project scope.
 
 ## Architecture and contracts
 
@@ -21,10 +28,12 @@ The broker defaults to read-only. Unknown sends, missing execution evidence and
 funding/ownership conflicts require explicit reconciliation. The funding ledger
 uses versioned bounded settlement policies; existing journals retain their policy.
 
-`EquityRunner` and `OptionRunner` drive bounded above/below-SMA strategies from
+`EquityRunner` and `OptionRunner` drive bounded target strategies from
 live one-minute underlying bars. Process restore is paused and retains identity,
 order budgets and limits. Later-date resume requires explicit session handling.
-They do not currently accept arbitrary user strategy callbacks.
+Custom callbacks use `CompletedBarStrategy`. Supply the same version, settings
+and initial state when restoring. Share a journal across runners to enforce
+common order budgets and stops. Recovery reconnects into a paused state.
 
 ## Preserve these boundaries
 
@@ -36,9 +45,13 @@ They do not currently accept arbitrary user strategy callbacks.
 - Never reuse a failed/uncertain send as a reason to create a replacement order.
 - Keep private integration journals and recovery evidence outside source archives.
 
-## Validation and outstanding work
+## Open work
 
-Use the offline tests, lint/type checks, strict docs build and isolated wheel
-smoke checks described in CONTRIBUTING.md. Integration results depend on the
-operator's account, entitlements, SDK and broker session; no personal session log
-is part of the public handoff. See [TODO.md](TODO.md) for remaining work.
+- Design a general provider contract before broadening Yahoo preview scope.
+- Extend evidence for natural partial fills and later-date cash release.
+- Expand execution-correction normalization and completed-order coverage.
+- Validate recovery with working paper orders after a disconnect.
+- Review settlement-calendar coverage before using dates outside its bounds.
+- Review public Git history, author identity metadata and GitHub-hosted artifacts.
+- Build fresh release artifacts and verify their contents before distribution.
+- Keep examples, parameter definitions and manual checks aligned with the API.

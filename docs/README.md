@@ -1,24 +1,29 @@
-# PyIBQuant documentation
+# PyIBQuant
 
-Start with the [quick start](QUICKSTART.md). It runs without an IBKR account,
-then shows how to replace synthetic bars with a small historical download.
-If you want real daily prices without TWS, use the
-[Yahoo Finance guide](YAHOO.md) for installation, charts and Python examples.
+Start with the [quick start](QUICKSTART.md) to run a synthetic example offline.
+You can then connect to IBKR for historical bars or use the optional
+[Yahoo Finance preview](YAHOO.md) for daily charts. Yahoo previews cannot
+serve as inputs to the strict backtest APIs.
 
-These docs describe the implemented `0.1.0.dev1` snapshot, not planned features.
+## From research to a paper account
 
-| I want to… | Read |
-|---|---|
-| Install and run my first example | [Quick start](QUICKSTART.md) |
-| Download real daily prices without TWS | [Yahoo Finance data](YAHOO.md) |
-| Look up market data, bars, datasets, quotes or caching | [Core API reference](API.md) |
-| Backtest built-in or custom strategies | [Backtesting guide](BACKTESTING.md) |
-| Validate a strategy step by step, through a paper run | [Strategy validation checklist](STRATEGY_LAB.md) |
-| Calculate signals, run studies or simulate a strategy | [Research and simulation API](RESEARCH.md) |
-| Inspect a paper account or understand runner/order arguments | [Paper trading API](PAPER_TRADING.md) |
-| Try features one at a time and diagnose failures | [Manual testing guide](MANUAL_TESTING.md) |
-| Understand advanced funding, recovery and execution workflows | [Operational workflows](WORKFLOWS.md) |
-| Find complete command-line programs | [Examples directory](https://github.com/RenormalizationTech/PyIBQuant/tree/main/examples) |
+1. **Test a rule.** Follow the [backtesting guide](BACKTESTING.md), then
+   [compare training and holdout results](COMPARISON.md).
+2. **Check the assumptions.** Use the [validation checklist](STRATEGY_LAB.md)
+   to review data quality, timing and costs. Simulated fills cannot predict execution quality.
+3. **Prepare a paper run.** Read the [operating guide](WORKFLOWS.md) for account
+   checks, funding and recovery. Learn how to [reuse a completed-bar rule](PROGRAMMABLE_PAPER.md).
+4. **Review the run.** Open the [live dashboard or exported report](DASHBOARD.md).
+   Use the [manual checks](MANUAL_TESTING.md) to diagnose failures.
+
+Paper orders require explicit opt-in. Stopping a runner leaves filled positions
+open. Real-money trading is unsupported.
+
+## API reference
+
+- [Market data, quotes and datasets](API.md)
+- [Research and simulation](RESEARCH.md)
+- [Paper accounts, orders and runners](PAPER_TRADING.md)
 
 ## How the pieces fit
 

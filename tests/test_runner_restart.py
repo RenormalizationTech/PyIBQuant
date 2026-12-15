@@ -182,6 +182,9 @@ def test_restore_cannot_reset_loss_or_order_limits(broker):
         restored.resume(feed(), at=T)
     assert restored._pnl_baseline == 0
     broker._record("pnl", dict(daily="0"), T.isoformat())
+    with pytest.raises(BrokerError, match="stop is latched"):
+        restored.resume(feed(), at=T)
+    broker.rearm_orders("Verify the independent per-run cap after reconciliation")
     for oid in range(10, 14):
         broker._record(
             "intent",

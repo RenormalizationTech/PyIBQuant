@@ -13,7 +13,7 @@ class RunLease:
         self.path = journal.with_name(journal.name + "." + run_id + ".lock")
         self._file: BinaryIO | None = None
 
-    def acquire(self) -> None:
+    def acquire(self, *, wait: bool = False) -> None:
         from ..broker import BrokerError
 
         if self._file is not None:
@@ -27,7 +27,7 @@ class RunLease:
         stream = self.path.open("a+b")
         self.path.chmod(0o600)
         try:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError as exc:
             stream.close()
             raise BrokerError("Another local runner still owns this run") from exc

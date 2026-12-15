@@ -11,7 +11,7 @@ from ..broker import BrokerError, money
 from ..quotes import Option, Quote
 
 if TYPE_CHECKING:
-    from ..broker import PaperBroker
+    from ..broker import OrderCheck, PaperBroker
 
 
 def tick_at(price: Decimal, rules: tuple[tuple[Decimal, Decimal], ...]) -> tuple[Decimal, Decimal]:
@@ -40,7 +40,7 @@ def round_limit(price: Decimal, side: str, rules: tuple[tuple[Decimal, Decimal],
 
 def submit_option_limit(
     broker: PaperBroker, selector: Option, side: str, quantity: int, limit_price: float,
-    *, quote: Quote, tag: str, key: str | None = None,
+    *, quote: Quote, tag: str, key: str | None = None, check: OrderCheck | None = None,
 ) -> int:
     if not isinstance(selector, Option) or not isinstance(quote, Quote):
         raise ValueError("Use an explicit Option and immutable quote")
@@ -107,4 +107,5 @@ def submit_option_limit(
             contract, selector.symbol, side, quantity, price, tag, key,
             dict(asset_type="OPT", currency="USD", multiplier=str(multiplier),
                  expiry=selector.expiry.strftime("%Y%m%d"), local_symbol=contract.localSymbol),
+            check=check,
         )

@@ -1,6 +1,6 @@
-"""Bounded one-minute above-SMA paper strategy; observation-only unless --execute is set.
+"""Run a bounded one-minute paper strategy, with above-SMA as the default.
 
-The --execute path is for the owner to run in a confirmed paper session.
+Observation is the default. Use --execute in a confirmed paper session.
 Stops never flatten positions. Pending-order cancellation follows the profile or
 the explicit --cancel-on-stop/--no-cancel-on-stop option.
 """
@@ -19,6 +19,7 @@ from time import monotonic, sleep
 from pyibquant import BrokerError, Market, PaperBroker
 from pyibquant.broker import money
 from pyibquant.trading.control_check import RunnerControlCheck
+from pyibquant.trading.controls import PaperControls
 from pyibquant.trading.performance import serve
 from pyibquant.trading.profile import PaperProfile
 from pyibquant.trading.runner import EquityRunner
@@ -105,7 +106,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("symbol", nargs="?")
     parser.add_argument(
-        "--profile", type=Path, help="Saved JSON paper configuration; never enables orders"
+        "--profile", type=Path, help="Load strategy and risk settings from a JSON paper profile"
     )
     parser.add_argument("--window", type=int)
     parser.add_argument(
@@ -125,7 +126,7 @@ def main() -> None:
         action="store_true",
         help="Preflight closing exactly one manual share; sends only with --execute",
     )
-    parser.add_argument("--journal", type=Path)
+    parser.add_argument("--journal", type=Path, help="Override the profile's SQLite journal path")
     args = parser.parse_args()
     if args.new_session and (not args.resume_run or not args.execute):
         parser.error("--new-session requires --resume-run and --execute")
@@ -156,8 +157,10 @@ def main() -> None:
     args.symbol = profile.symbol
     if args.resume_run and args.close_existing_share:
         parser.error("--resume-run cannot close or adopt a starting share")
+    strategy = profile.build_strategy()
     with PaperBroker.ibkr(**profile.broker_options(execute=args.execute)) as broker:
-        restored = EquityRunner.restore(broker, args.resume_run) if args.resume_run else None
+        restored = (EquityRunner.restore(broker, args.resume_run, strategy=strategy)
+                    if args.resume_run else None)
         if restored is not None:
             if restored.config.symbol != args.symbol.upper():
                 parser.error("Symbol differs from the persisted run configuration")
@@ -200,8 +203,10 @@ def main() -> None:
                 runner = restored or EquityRunner(
                     broker,
                     profile.runner_config(execute=args.execute),
+                    strategy=strategy,
                 )
-                server = serve(broker)
+                operator = PaperControls(broker, [runner])
+                server = serve(broker, controls=operator)
                 worker = Thread(target=server.serve_forever, daemon=True)
                 worker.start()
                 print(f"Account performance: http://127.0.0.1:{server.server_port}", flush=True)

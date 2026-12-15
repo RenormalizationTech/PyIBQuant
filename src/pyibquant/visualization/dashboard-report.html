@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Paper trading report · PyIBQuant</title>
+  <style>$styles</style>
+</head>
+<body class="report">
+  <main class="shell">
+    <header class="report-heading">
+      <div class="brand">PyIBQuant <span class="context">Paper trading</span></div>
+      <h1>Paper trading report</h1>
+      <p id="report-period" class="muted"></p>
+    </header>
+    <section id="alerts" class="alerts" aria-label="Account alerts" hidden></section>
+    <section class="report-section">
+      <div class="panel-heading"><h2>Session summary</h2><span id="account" class="badge"></span></div>
+      <div id="session-summary"></div>
+    </section>
+    <section class="report-section">
+      <h2>Account performance</h2>
+      <dl id="overview-metrics" class="kpis"></dl>
+      <div id="account-chart"></div>
+    </section>
+    <section class="report-section">
+      <h2>Trade summary</h2>
+      <div id="trade-summary"></div>
+    </section>
+    <section id="comparison" class="report-section" hidden></section>
+    <details id="full-report" class="full-report">
+      <summary><span class="when-closed">Show full report</span><span class="when-open">Hide full report</span></summary>
+      <div id="strategy-list"></div>
+      <section id="run-details"></section>
+      <div id="portfolio-details"></div>
+      <div id="account-history"></div>
+      <div id="account-records"></div>
+    </details>
+    <footer id="report-footer" class="footer"></footer>
+    <noscript><p>Enable JavaScript to view the saved account data.</p></noscript>
+  </main>
+  <script type="application/json" id="dashboard-data">$data</script>
+  <script>$script</script>
+</body>
+</html>

@@ -37,7 +37,7 @@ def test_warmup_does_not_trade_and_new_bar_buys_exact_option_once(broker, option
     runner.step(series, q_at(option_setup, T), at=T)
     broker._adapter.send_order.assert_not_called()
     at = advance(series)
-    broker._record("pnl", dict(daily="0"), at.isoformat())
+    broker._record("pnl", dict(daily="0", unrealized="0", realized="0"), at.isoformat())
     with patch("pyibquant.trading.option_order.datetime") as clock:
         clock.now.return_value = at
         assert runner.step(series, q_at(option_setup, at), at=at) == 10
@@ -61,7 +61,7 @@ def test_observation_never_calls_order_transport(broker, option_setup):
 def test_invalid_option_quote_or_premium_cannot_submit(broker, option_setup, failure):
     runner, series = ready(broker, option_setup)
     at = advance(series)
-    broker._record("pnl", dict(daily="0"), at.isoformat())
+    broker._record("pnl", dict(daily="0", unrealized="0", realized="0"), at.isoformat())
     q = q_at(option_setup, at)
     if failure == "stale":
         q = q_at(option_setup, T - timedelta(minutes=1))
@@ -125,7 +125,7 @@ def test_below_sma_and_owned_exit_use_option_not_underlying(broker, option_setup
     broker.refresh()
     broker._adapter.allocate_id.return_value = 11
     at = advance(series)
-    broker._record("pnl", dict(daily="0"), at.isoformat())
+    broker._record("pnl", dict(daily="0", unrealized="0", realized="0"), at.isoformat())
     with patch("pyibquant.trading.option_order.datetime") as clock:
         clock.now.return_value = at
         assert runner.step(series, q_at(option_setup, at), at=at) == 11
@@ -137,7 +137,7 @@ def test_below_sma_and_owned_exit_use_option_not_underlying(broker, option_setup
 def test_option_partial_fill_prevents_repeated_target_order(broker, option_setup):
     runner, series = ready(broker, option_setup)
     at = advance(series)
-    broker._record("pnl", dict(daily="0"), at.isoformat())
+    broker._record("pnl", dict(daily="0", unrealized="0", realized="0"), at.isoformat())
     with patch("pyibquant.trading.option_order.datetime") as clock:
         clock.now.return_value = at
         runner.step(series, q_at(option_setup, at), at=at)
@@ -146,7 +146,7 @@ def test_option_partial_fill_prevents_repeated_target_order(broker, option_setup
     at += timedelta(minutes=1)
     series.update(Bar(T + timedelta(minutes=2), 102, 102, 102, 102, 1))
     series.last_live_update = at
-    broker._record("pnl", dict(daily="0"), at.isoformat())
+    broker._record("pnl", dict(daily="0", unrealized="0", realized="0"), at.isoformat())
     runner.step(series, q_at(option_setup, at), at=at)
     broker._adapter.send_order.assert_called_once()
     runner.stop()

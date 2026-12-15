@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Paper dashboard · PyIBQuant</title>
+  <style>$styles</style>
+</head>
+<body class="live">
+  <a class="skip-link" href="#dashboard">Skip to dashboard</a>
+  <header class="topbar">
+    <div><span class="brand">PyIBQuant</span><span class="context">Paper trading</span></div>
+    <div class="connection"><span id="connection" class="badge">Loading</span>
+      <span id="account" class="muted"></span></div>
+  </header>
+  <main id="dashboard" class="shell" tabindex="-1">
+    <div class="page-heading">
+      <div><h1>Paper dashboard</h1><p id="account-context" class="muted"></p></div>
+      <button id="refresh" class="button" type="button">Refresh</button>
+    </div>
+    <nav class="tabs" role="tablist" aria-label="Dashboard">
+      <button type="button" role="tab" id="tab-overview" aria-controls="overview" aria-selected="true">Overview</button>
+      <button type="button" role="tab" id="tab-strategies" aria-controls="strategies" aria-selected="false" tabindex="-1">Strategies</button>
+      <button type="button" role="tab" id="tab-portfolio" aria-controls="portfolio" aria-selected="false" tabindex="-1">Portfolio</button>
+      <button type="button" role="tab" id="tab-history" aria-controls="history" aria-selected="false" tabindex="-1">History</button>
+      <button type="button" role="tab" id="tab-settings" aria-controls="settings" aria-selected="false" tabindex="-1">Settings</button>
+    </nav>
+    <section id="alerts" class="alerts" aria-label="Account alerts" aria-live="polite" hidden></section>
+
+    <section id="overview" role="tabpanel" aria-labelledby="tab-overview" tabindex="0">
+      <dl id="overview-metrics" class="kpis"></dl>
+      <div id="overview-grid" class="overview-grid">
+        <section id="overview-performance" class="panel">
+          <div class="panel-heading">
+            <h2>Account performance</h2>
+            <select id="chart-metric" aria-label="Account performance metric">
+              <option value="value">Net liquidation</option>
+              <option value="daily">Daily P&amp;L</option>
+              <option value="cash">Cash balance</option>
+            </select>
+          </div>
+          <div id="account-chart"></div>
+        </section>
+        <section id="overview-activity" class="panel">
+          <div class="panel-heading">
+            <h2>Active strategies</h2>
+            <button type="button" class="text-button" data-tab="strategies">View all</button>
+          </div>
+          <p id="activity-context" class="muted small"></p>
+          <div id="activity"></div>
+        </section>
+      </div>
+      <p id="overview-empty" class="muted" hidden>Overview widgets are hidden.
+        <button type="button" class="text-button" data-tab="settings">Manage widgets</button>
+      </p>
+    </section>
+    <section id="strategies" role="tabpanel" aria-labelledby="tab-strategies" tabindex="0" hidden>
+      <div id="strategy-list"></div>
+      <section id="run-details"></section>
+    </section>
+    <section id="portfolio" role="tabpanel" aria-labelledby="tab-portfolio" tabindex="0" hidden>
+      <div id="portfolio-details"></div>
+    </section>
+    <section id="history" role="tabpanel" aria-labelledby="tab-history" tabindex="0" hidden>
+      <div id="account-history"></div>
+      <section id="comparison" class="panel" hidden></section>
+      <div id="account-records"></div>
+    </section>
+    <section id="settings" role="tabpanel" aria-labelledby="tab-settings" tabindex="0" hidden>
+      <section class="panel settings">
+        <h2>Overview widgets</h2>
+        <p class="muted">Preferences are saved in this browser. Account alerts stay visible on every tab.</p>
+        <fieldset>
+          <legend class="visually-hidden">Visible widgets</legend>
+          <label><input type="checkbox" value="metrics" checked> Account indicators</label>
+          <label><input type="checkbox" value="performance" checked> Performance chart</label>
+          <label><input type="checkbox" value="activity" checked> Active strategies</label>
+        </fieldset>
+        <button type="button" class="button" id="reset-widgets">Reset widgets</button>
+      </section>
+    </section>
+    <footer class="footer"><span>Read-only observer</span><time id="last-refresh" aria-label="Last successful refresh"></time></footer>
+    <noscript><p>Enable JavaScript to view the dashboard.</p></noscript>
+  </main>
+  <script type="application/json" id="dashboard-data">$data</script>
+  <script>$script</script>
+</body>
+</html>

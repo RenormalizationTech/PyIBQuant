@@ -1,4 +1,4 @@
-"""Command-line historical and live chart entry point."""
+"""Command-line charts, cache management and paper trading inspection."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import shlex
 import sys
 from pathlib import Path
+from sqlite3 import Error as SQLiteError
 
 from .data.cache import HistoricalCache, default_cache_dir
 from .errors import ConnectionError, PyIBQuantError
@@ -56,8 +57,33 @@ def main() -> int:
     cache = sub.add_parser("cache", help="Inspect or clear the local historical cache without IBKR")
     cache.add_argument("action", choices=["inspect", "clear"])
     cache.add_argument("--cache-dir", type=Path, default=default_cache_dir())
+    paper = sub.add_parser("paper", help="Inspect paper configuration and journal state")
+    paper_commands = paper.add_subparsers(dest="paper_command", required=True)
+    preflight = paper_commands.add_parser("preflight", help="Check a paper profile")
+    preflight.add_argument("--profile", type=Path)
+    preflight.add_argument("--connect", action="store_true", help="Explicit read-only API checks")
+    status = paper_commands.add_parser("status", help="Inspect a local journal offline")
+    status.add_argument("--profile", type=Path)
+    status.add_argument("--journal", type=Path)
+    status.add_argument("--account")
+    status.add_argument("--run-id")
     args = parser.parse_args()
     try:
+        if args.command == "paper":
+            from .trading.preflight import check_profile, paper_status
+            from .trading.profile import PaperProfile
+
+            profile = PaperProfile.load(args.profile) if args.profile else PaperProfile()
+            if args.paper_command == "preflight":
+                report = check_profile(profile, connect=args.connect)
+                print(json.dumps(report, indent=2))
+                return 0 if report["local_ready"] else 1
+            report = paper_status(
+                args.journal or profile.journal, account=args.account or profile.account,
+                run_id=args.run_id,
+            )
+            print(json.dumps(report, indent=2))
+            return 0
         if args.command == "cache":
             store = HistoricalCache(args.cache_dir)
             if args.action == "inspect":
@@ -112,7 +138,7 @@ def main() -> int:
             else:
                 print(bars.plot(args.output, open_browser=not args.no_browser))
         return 0
-    except (PyIBQuantError, ImportError, ValueError, OSError) as exc:
+    except (PyIBQuantError, ImportError, ValueError, OSError, SQLiteError) as exc:
         print(f"pyibquant: {exc}", file=sys.stderr)
         if (args.command == "chart" and args.provider == "ibkr"
                 and isinstance(exc, (ConnectionError, ImportError))):

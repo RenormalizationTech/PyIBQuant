@@ -31,7 +31,7 @@ pyibquant = "pyibquant.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-pyibquant = ["py.typed", "visualization/*.html", "visualization/*.js"]
+pyibquant = ["py.typed", "visualization/*.html", "visualization/*.css", "visualization/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

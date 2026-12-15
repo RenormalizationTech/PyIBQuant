@@ -18,9 +18,12 @@ from .options import OptionChain, OptionChainGroup
 from .quote_stream import QuoteStream
 from .quotes import Option, Quote
 from .requests import BarRequest
+from .strategy import CompletedBarStrategy, TargetContext, builtin_strategy
+from .trading.risk import AccountLimits
 
 __all__ = [
     "AccountSnapshot",
+    "AccountLimits",
     "AccountValue",
     "BrokerError",
     "OrderWaitError",
@@ -33,6 +36,7 @@ __all__ = [
     "BarSeries",
     "BarRequest",
     "CoverageAudit",
+    "CompletedBarStrategy",
     "DatasetCollectionError",
     "HistoricalCache",
     "HistoricalRangeError",
@@ -42,4 +46,6 @@ __all__ = [
     "OptionChainGroup",
     "Quote",
     "QuoteStream",
+    "TargetContext",
+    "builtin_strategy",
 ]

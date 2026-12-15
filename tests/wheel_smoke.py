@@ -34,6 +34,7 @@ from pyibquant.studies import daily_correlations, intraday_scaling
 from pyibquant.trading.cancel_check import check_tag
 from pyibquant.trading.funding import SettlementPolicy
 from pyibquant.trading.option_runner import OptionRunner
+from pyibquant.trading.performance import payload, render
 from pyibquant.trading.profile import PaperProfile
 
 assert Path(pyibquant.__file__).is_relative_to(Path(sys.prefix)), pyibquant.__file__
@@ -68,7 +69,10 @@ with TemporaryDirectory() as directory:
     with PaperBroker(adapter, Path(directory) / 'account.sqlite3', account='DU123') as broker:
         assert broker.readonly and not broker.snapshot().complete
         assert broker.funding()['usable'] is None
-        assert broker.report(Path(directory) / 'account.html').is_file()
+        report = broker.report(Path(directory) / 'account.html').read_text()
+        assert "Show full report" in report and "fetch(" not in report
+        dashboard = render(payload(broker.journal.events(), broker.snapshot()), live=True)
+        assert 'role="tablist"' in dashboard and 'fetch("/data"' in dashboard
         assert broker.strategy_ledger('smoke').complete
         assert broker.export_strategy('smoke', Path(directory) / 'strategy.json').is_file()
         from pyibquant.trading.offline import load_account

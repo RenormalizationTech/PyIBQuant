@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from ..broker import money
+from ..strategy import CompletedBarStrategy, builtin_strategy
+from .risk import AccountLimits
 from .runner import RunnerConfig
 
 
@@ -30,9 +32,16 @@ class PaperProfile:
     max_data_age: float = 15
     seconds: float = 600
     cancel_on_stop: bool = True
+    strategy: dict[str, Any] | None = None
+    max_spread_bps: float | None = None
+    max_limit_price: float | None = None
+    max_daily_orders: int | None = None
+    max_daily_notional: float | None = None
 
     def __post_init__(self) -> None:
         self.runner_config()
+        self.build_strategy()
+        self.account_limits()
         if type(self.version) is not int or self.version != 1:
             raise ValueError("Unsupported paper profile version")
         if not isinstance(self.host, str) or not self.host or any(c.isspace() for c in self.host):
@@ -80,7 +89,24 @@ class PaperProfile:
             max_orders=self.max_orders,
             max_session_loss=self.max_session_loss,
             max_data_age=self.max_data_age,
+            max_spread_bps=self.max_spread_bps,
+            max_limit_price=self.max_limit_price,
         )
+
+    def build_strategy(self) -> CompletedBarStrategy | None:
+        if self.strategy is None:
+            return None
+        if not isinstance(self.strategy, dict) or "name" not in self.strategy:
+            raise ValueError("strategy must be a JSON object naming a built-in strategy")
+        try:
+            return builtin_strategy(**({"window": self.window} | self.strategy))
+        except TypeError as exc:
+            raise ValueError(f"Invalid built-in strategy settings: {exc}") from exc
+
+    def account_limits(self) -> AccountLimits | None:
+        if self.max_daily_orders is None and self.max_daily_notional is None:
+            return None
+        return AccountLimits(self.max_daily_orders, self.max_daily_notional)
 
     def broker_options(self, *, execute: bool = False, preflight: bool = False) -> dict[str, Any]:
         if preflight and execute:
@@ -95,6 +121,7 @@ class PaperProfile:
             max_quantity=self.quantity,
             readonly=not execute,
             paper_confirmed=execute,
+            account_limits=self.account_limits() if execute else None,
         )
 
     @classmethod

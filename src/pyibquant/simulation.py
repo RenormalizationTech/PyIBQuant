@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 from .bars import Bar
 from .dataset import BarDataset
+from .strategy import CompletedBarStrategy
 
 _SPANS = {'30s': 30, '1min': 60, '5min': 300, '15min': 900, '30min': 1800,
           '1h': 3600, '2h': 7200, '4h': 14400, '1d': 86400}
@@ -419,8 +420,15 @@ def simulate(
     if len(set(identities)) != len(identities):
         raise ValueError('Supply each instrument once; aliases cannot create separate positions')
     model = execution if execution is not None else NextOpen()
+    settings = dict(strategy_settings or {})
+    history_limit = None
+    if isinstance(strategy, CompletedBarTarget):
+        settings["completed_bar_target"] = strategy.settings()
+        history_limit = strategy.strategy.lookback
+        strategy = CompletedBarTarget(strategy.instrument, strategy.strategy,
+                                      quantity=strategy.quantity)
     provenance = dict(
-        strategy=dict(strategy_settings or {}), execution=dict(model.settings()),
+        strategy=settings, execution=dict(model.settings()),
         timing='completed bars -> strategy -> opens at the same timestamp',
         daily_clock='synthetic UTC calendar days; no daily/intraday mixing',
         order_priority='submission order; no cash or position reservation',
@@ -451,7 +459,7 @@ def simulate(
     orders: dict[int, Order] = {}
     fills: list[Fill] = []
     curve: list[EquityPoint] = []
-    history: dict[str, list[Bar]] = {key: [] for key in feeds}
+    history: dict[str, deque[Bar]] = {key: deque(maxlen=history_limit) for key in feeds}
     available: dict[str, datetime | None] = dict.fromkeys(feeds)
     active = False
     now = times[0]
@@ -616,9 +624,52 @@ class TargetStrategy:
         target = self.target(context)
         if type(target) is not int or target < 0:
             raise ValueError('Target must be a nonnegative whole quantity')
-        for order in context.orders:
-            if order.instrument == self.instrument and order.status == 'pending':
-                context.cancel(order.id)
-        delta = target - context.portfolio.positions[self.instrument].quantity
-        if delta:
-            context.submit(self.instrument, 'buy' if delta > 0 else 'sell', abs(delta))
+        _rebalance(context, self.instrument, target)
+
+
+def _rebalance(context: Context, instrument: str, target: int) -> None:
+    for order in context.orders:
+        if order.instrument == instrument and order.status == 'pending':
+            context.cancel(order.id)
+    delta = target - context.portfolio.positions[instrument].quantity
+    if delta:
+        context.submit(instrument, 'buy' if delta > 0 else 'sell', abs(delta))
+
+
+class CompletedBarTarget:
+    """Adapt a completed-bar target to next-open execution on one equity feed."""
+
+    def __init__(
+        self, instrument: str, strategy: CompletedBarStrategy, *, quantity: int = 1,
+    ) -> None:
+        if type(quantity) is not int or quantity < 1:
+            raise ValueError("Target sizing must be a positive whole quantity")
+        self.instrument, self.strategy, self.quantity = instrument, strategy, quantity
+        self._state = strategy.new_state()
+
+    def settings(self) -> dict[str, Any]:
+        return dict(instrument=self.instrument, quantity=self.quantity,
+                    strategy=self.strategy.identity())
+
+    def on_bar(self, context: Context) -> None:
+        if self.instrument not in context.instruments:
+            raise ValueError("Unknown completed-bar target feed")
+        if context.instruments[self.instrument].asset_type != "equity":
+            raise ValueError("CompletedBarTarget requires an equity feed")
+        if self.instrument in context.updated:
+            target = self._decide(context)
+            if target is not None:
+                _rebalance(context, self.instrument, target)
+
+    def _decide(self, context: Context) -> int | None:
+        instrument = context.instruments[self.instrument]
+        bars = context.data[self.instrument].bars[-self.strategy.lookback:]
+        span = (timedelta(seconds=_SPANS[instrument.interval])
+                if instrument.interval != "1d" else None)
+        result = self.strategy.decide_target(
+            instrument.symbol, context.timestamp, bars, self.quantity, self._state, interval=span,
+        )
+        if result is None:
+            return None
+        target, self._state = result
+        return target

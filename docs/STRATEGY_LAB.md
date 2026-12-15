@@ -12,10 +12,10 @@ Work through these tasks in order. Each has a concrete output and a completion
 check. This is a software-testing sequence, not a recommended investment strategy.
 Symbols, costs and caps are examples; choose your own experimental assumptions.
 
-The offline simulator accepts custom strategy callbacks. The paper runners
-currently implement above-SMA equities and above/below-SMA selected options;
-arbitrary backtest callbacks cannot yet be passed directly to a paper runner.
-A custom paper strategy needs an implementation change, not just a CLI switch.
+Use [programmable paper strategies](PROGRAMMABLE_PAPER.md) to share a
+`CompletedBarStrategy` across simulation and paper runs. A callback that
+submits simulated orders directly needs to be adapted to return a target
+quantity. The paper runner handles orders and applies its own limits.
 
 ## 1. Verify the offline accounting
 
@@ -276,5 +276,6 @@ Keep a private note for each experiment under `charts/lab/` containing:
   outstanding actions; keep these account-specific details out of public source
 
 Start with tasks 1–7 for new strategy ideas. Use 9–11 to learn the supported paper
-lifecycle; implement a custom paper strategy interface before attempting to deploy
-an arbitrary offline callback.
+lifecycle. Compare decisions on the same completed bars before using a custom
+target in observation mode. A pause skips missed decisions, so a stateful
+callback may diverge from an uninterrupted replay after resume.

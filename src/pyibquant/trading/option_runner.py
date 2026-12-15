@@ -6,21 +6,56 @@ selection is explicit; no rolling, expiry-day execution or multi-leg lifecycle.
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from decimal import ROUND_DOWN, ROUND_UP, Decimal, InvalidOperation
 from typing import Any
 
 from ..bars import BarSeries
-from ..broker import BrokerError, PaperBroker, money
+from ..broker import BrokerError, OrderCheck, PaperBroker, money
 from ..quotes import Option, Quote
+from ..strategy import CompletedBarStrategy
 from .funding import NY
 from .option_order import round_limit, tick_at
 from .runner import EquityRunner, RunnerConfig
 
+ENTRY_SIGNALS = ("above_sma", "below_sma", "breakout_up", "breakout_down",
+                 "rebound_low", "reversal_high")
+
+
+@dataclass(frozen=True)
+class PremiumLimits:
+    """Absolute per-unit USD bid exit levels and rounded buy limit ceiling."""
+
+    exit_below: Decimal | None = None
+    exit_above: Decimal | None = None
+    max_entry: Decimal | None = None
+
+    def __post_init__(self) -> None:
+        for level in (self.exit_below, self.exit_above, self.max_entry):
+            if level is not None and (
+                not isinstance(level, Decimal) or money(level) is None or level <= 0
+            ):
+                raise ValueError("Premium thresholds must be positive finite Decimals")
+        if self.exit_below is not None:
+            for ceiling in (self.exit_above, self.max_entry):
+                if ceiling is not None and self.exit_below >= ceiling:
+                    raise ValueError("Lower bid exit must be below upper exit and entry cap")
+
+    def checkpoint(self) -> dict[str, str | None]:
+        return {k: str(v) if v is not None else None for k, v in asdict(self).items()}
+
+    @classmethod
+    def restore(cls, value: Any) -> PremiumLimits:
+        if not isinstance(value, dict) or value.keys() != {"exit_below", "exit_above", "max_entry"}:
+            raise ValueError("Invalid premium limit checkpoint")
+        if any(v is not None and not isinstance(v, str) for v in value.values()):
+            raise ValueError("Invalid premium threshold")
+        return cls(**{k: Decimal(v) if v is not None else None for k, v in value.items()})
+
 
 class OptionRunner(EquityRunner):
-    """One long selected contract, driven by underlying above/below-SMA targets.
+    """One selected long contract with underlying signals and optional premium limits.
 
     Completion/warmup uses the independent underlying one-minute bar feed.
     Execution uses the exact selected option's live quote and SMART tick ladder.
@@ -28,15 +63,28 @@ class OptionRunner(EquityRunner):
     """
 
     def __init__(self, broker: PaperBroker, config: RunnerConfig, selector: Option,
-                 *, entry_when: str = "above_sma", premium_grid: Decimal = Decimal(".05")) -> None:
+                 *, entry_when: str | None = None, premium_grid: Decimal = Decimal(".05"),
+                 strategy: CompletedBarStrategy | None = None,
+                 limits: PremiumLimits = PremiumLimits()) -> None:
         if selector.symbol != config.symbol or config.quantity != 1:
             raise ValueError("Option runner requires a matching underlying and one contract")
-        if entry_when not in {"above_sma", "below_sma"}:
-            raise ValueError("entry_when must be above_sma or below_sma")
+        if strategy is None:
+            if entry_when is None:
+                entry_when = "above_sma"
+            if entry_when not in ENTRY_SIGNALS:
+                raise ValueError(f"entry_when must be one of {ENTRY_SIGNALS}")
+            if entry_when not in {"above_sma", "below_sma"} and config.window < 3:
+                raise ValueError("Breakout and reversal signals require at least three closes")
+        elif entry_when is not None:
+            raise ValueError("Choose either entry_when or strategy")
+        if not isinstance(limits, PremiumLimits):
+            raise ValueError("Expected PremiumLimits")
         if (not isinstance(premium_grid, Decimal) or not premium_grid.is_finite()
             or premium_grid <= 0):
             raise ValueError("premium_grid must be a positive finite Decimal")
-        super().__init__(broker, config)
+        super().__init__(broker, config, strategy=strategy)
+        self.limits = limits
+        self._exit_latched = False
         self.premium_grid = premium_grid
         self.selector, self.entry_when = selector, entry_when
         self._option_id: int | None = None
@@ -85,6 +133,8 @@ class OptionRunner(EquityRunner):
         price = round_limit(price, side, self._rules)
         if price % self.premium_grid:
             raise BrokerError("Option premium grid conflicts with the broker tick ladder")
+        if side == "BUY" and self.limits.max_entry is not None and price > self.limits.max_entry:
+            raise BrokerError("Rounded option buy limit exceeds the maximum entry premium")
         return price
 
     def _notional(self, price: Decimal, quantity: Decimal) -> Decimal:
@@ -93,31 +143,82 @@ class OptionRunner(EquityRunner):
         return price * quantity * self._multiplier
 
     def _submit_order(self, side: str, quantity: int, price: Decimal, quote: Quote,
-                      *, key: str) -> int:
+                      *, key: str, check: OrderCheck) -> int:
         return self.broker.submit_option_limit(self.selector, side, quantity, float(price),
-                                               quote=quote, tag=self.run_id, key=key)
+                                               quote=quote, tag=self.run_id, key=key, _check=check)
 
     def _target(self, closes: list[float]) -> int:
         if self.entry_when == "above_sma":
             return super()._target(closes)
-        return int(closes[-1] < sum(closes[-self.config.window:]) / self.config.window)
+        window = closes[-self.config.window:]
+        last = window[-1]
+        if self.entry_when == "below_sma":
+            return int(last < sum(window) / self.config.window)
+        if self.entry_when == "breakout_up":
+            return int(last > max(window[:-1]))
+        if self.entry_when == "breakout_down":
+            return int(last < min(window[:-1]))
+        prior = window[-2]
+        if self.entry_when == "rebound_low":
+            return int(prior < min(window[:-2]) and last > prior)
+        if self.entry_when == "reversal_high":
+            return int(prior > max(window[:-2]) and last < prior)
+        raise ValueError("Unrecognized option signal")
+
+    def _adjust_target(self, target: int, quote: Quote) -> int:
+        if target == 0:
+            self._exit_latched = False
+            return 0
+        if self._exit_latched:
+            return 0
+        bid = money(quote.bid)
+        if bid is None or bid <= 0:
+            raise BrokerError("Invalid option bid")
+        lower, upper = self.limits.exit_below, self.limits.exit_above
+        if (lower is not None and bid <= lower) or (upper is not None and bid >= upper):
+            self._exit_latched = True
+            self._log("premium_exit", bid=str(bid), limits=self.limits.checkpoint())
+            return 0
+        return target
 
     def _execution_checkpoint(self) -> dict[str, Any]:
-        return dict(kind="option", selector={**asdict(self.selector),
+        return dict(kind="option", version=3, selector={**asdict(self.selector),
                     "expiry": self.selector.expiry.isoformat()}, entry_when=self.entry_when,
                     instrument_id=self._option_id,
                     multiplier=str(self._multiplier) if self._multiplier is not None else None,
                     premium_grid=str(self.premium_grid),
+                    limits=self.limits.checkpoint(),
+                    exit_latched=self._exit_latched,
                     rules=[[str(edge), str(tick)] for edge, tick in self._rules])
 
     @classmethod
     def from_execution_checkpoint(cls, broker: PaperBroker, config: RunnerConfig,
-                                  value: dict[str, Any]) -> OptionRunner:
+                                  value: dict[str, Any], *,
+                                  strategy: CompletedBarStrategy | None = None) -> OptionRunner:
         try:
             selector = Option(**{**value["selector"],
                                  "expiry": date.fromisoformat(value["selector"]["expiry"])})
-            runner = cls(broker, config, selector, entry_when=value["entry_when"],
-                         premium_grid=Decimal(value.get("premium_grid", ".05")))
+            if (value["entry_when"] is None) != (strategy is not None):
+                raise ValueError("Option signal and strategy mismatch")
+            if "version" not in value and "limits" not in value and "exit_latched" not in value:
+                limits = PremiumLimits()
+                latched = False
+            elif type(value.get("version")) is int and value["version"] in (2, 3):
+                limits = PremiumLimits.restore(value["limits"])
+                if value["version"] == 3:
+                    latched = value["exit_latched"]
+                    if type(latched) is not bool:
+                        raise ValueError("Invalid premium exit latch")
+                else:
+                    # Earlier checkpoints lacked evidence that a premium exit had reset.
+                    latched = limits.exit_below is not None or limits.exit_above is not None
+            else:
+                raise ValueError("Unsupported option checkpoint version")
+            runner = cls(
+                broker, config, selector, entry_when=value["entry_when"], strategy=strategy,
+                limits=limits, premium_grid=Decimal(value.get("premium_grid", ".05")),
+            )
+            runner._exit_latched = latched
             identity, multiplier = value["instrument_id"], money(value["multiplier"])
             rules = tuple((Decimal(e), Decimal(t)) for e, t in value["rules"])
             if type(identity) is not int or identity <= 0 or multiplier is None or multiplier <= 0:

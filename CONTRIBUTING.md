@@ -12,6 +12,7 @@ ruff check src examples tests
 mypy
 ```
 
+The offline CI workflow runs these checks on Python 3.11–3.14.
 Run checks appropriate to the change. The normal pytest suite does not connect to
 a broker or send orders. Optional provider dependencies may enable more tests.
 The official IBKR SDK is installed separately; the base package must remain
@@ -28,15 +29,14 @@ synthetic fills clearly separated.
 - `src/pyibquant/`: public containers, market entry point and research APIs
 - `src/pyibquant/data/`: historical requests, optional providers and cache
 - `src/pyibquant/trading/`: paper adapters, funding, journals and runner lifecycle
-- `src/pyibquant/visualization/`: optional read-only chart viewer
+- `src/pyibquant/visualization/`: chart viewer, read-only live dashboard and HTML reports
 - `examples/`: standalone programs with CLI arguments
 - `tests/`: offline unit/regression tests and explicit integration harnesses
 - `docs/`: user-facing website source
-- `contributing/`: documentation authoring and publishing instructions
+- `contributing/`: architecture, roadmap and documentation maintenance
 
-See [HANDOFF.md](HANDOFF.md) for implementation boundaries,
-[PROJECT_PLAN.md](PROJECT_PLAN.md) for design direction and [TODO.md](TODO.md) for
-remaining work. These files describe the project, not a particular account/session.
+See [Architecture and roadmap](contributing/ARCHITECTURE.md) for design
+constraints and open work.
 
 ## Documentation
 

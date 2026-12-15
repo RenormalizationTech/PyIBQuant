@@ -15,6 +15,11 @@ import venv
 import zipfile
 from pathlib import Path
 
+DASHBOARD_ASSETS = (
+    "dashboard-live.html", "dashboard-report.html", "dashboard.css", "dashboard.js",
+    "dashboard-live.js", "dashboard-report.js",
+)
+
 
 def run(*command, cwd=None):
     subprocess.run(command, cwd=cwd, check=True)
@@ -32,7 +37,7 @@ def main() -> None:
         source = work / 'source'
         source.mkdir()
         for name in ('pyproject.toml', 'MANIFEST.in', 'LICENSE', 'README.md', 'CHANGELOG.md',
-                     'CONTRIBUTING.md', 'HANDOFF.md', 'PROJECT_PLAN.md', 'TODO.md', 'mkdocs.yml'):
+                     'CONTRIBUTING.md', 'mkdocs.yml'):
             shutil.copy2(root / name, source / name)
         for directory in ('src', 'examples', 'tests', 'docs', 'contributing'):
             shutil.copytree(root / directory, source / directory,
@@ -46,12 +51,16 @@ def main() -> None:
         unpacked.mkdir()
         with tarfile.open(archive) as package:
             names = package.getnames()
+            for asset in DASHBOARD_ASSETS:
+                assert any(name.endswith(f"/src/pyibquant/visualization/{asset}") for name in names)
             for required in ('examples/research_studies.py', 'docs/API.md', 'CHANGELOG.md',
                              'tests/wheel_smoke.py', 'tests/live_workflow_check.py',
                              'examples/paper_aapl.json', 'examples/paper_preflight.py',
                              'examples/paper_cancel_check.py', 'examples/paper_option_strategy.py',
+                             'examples/paper_aapl_round_trip.py',
                              'mkdocs.yml', 'docs/stylesheets/extra.css', 'docs/STRATEGY_LAB.md',
-                             'docs/BACKTESTING.md', 'CONTRIBUTING.md', 'contributing/DOCUMENTATION.md'):
+                             'docs/BACKTESTING.md', 'CONTRIBUTING.md',
+                             'contributing/ARCHITECTURE.md', 'contributing/DOCUMENTATION.md'):
                 assert any(name.endswith('/' + required) for name in names), required
             assert not any('/charts/' in name or '/.venv/' in name or '/.git/' in name
                            or '/private/' in name or name.endswith(('.sqlite3', '.sqlite', '.pem'))
@@ -67,6 +76,8 @@ def main() -> None:
         wheel = next(stage.glob('*.whl'))
         with zipfile.ZipFile(wheel) as package:
             names = package.namelist()
+            for asset in DASHBOARD_ASSETS:
+                assert f"pyibquant/visualization/{asset}" in names
             for required in ('pyibquant/simulation.py', 'pyibquant/studies.py',
                              'pyibquant/collection.py', 'pyibquant/py.typed',
                              'pyibquant/visualization/chart.js',

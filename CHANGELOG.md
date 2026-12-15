@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Share completed-bar targets between equity simulation and paper runners.
+  Restore versioned callback settings and state from run checkpoints.
+- Add selected long-option breakout and reversal rules, premium limits and
+  persistent exit signals.
+- Add optional spread and price caps. Enforce submission stops and daily
+  budgets across runs sharing a journal.
+  Reconcile revised executions and recover paused after a connection failure.
+- Inspect preflight and journal status from the CLI. Compare simulations with
+  attributed runs and inspect execution markers on the paper dashboard.
+- Separate the live dashboard from exported HTML reports. Add a one-share
+  AAPL paper round trip that checks commissions and post-fill P&L on both legs.
+- Run offline tests and static checks in CI for Python 3.11 through 3.14.
+
 ## 0.1.0.dev1
 
 Development snapshot; no stable release is implied.

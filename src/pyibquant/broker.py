@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Mapping
+import re
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
@@ -19,9 +20,11 @@ from zoneinfo import ZoneInfo
 
 from .errors import PyIBQuantError
 from .quotes import Option, Quote
+from .trading.checkpoint import RunLease
 from .trading.funding import SettlementPolicy, baseline_payload, cash_ledger
 from .trading.journal import Journal
 from .trading.ledger import StrategyLedger, contract_multiplier, strategy_ledger
+from .trading.risk import RISK_EVENTS, AccountLimits, account_risk, order_risk_reason
 
 
 class BrokerError(PyIBQuantError):
@@ -30,9 +33,16 @@ class BrokerError(PyIBQuantError):
 
 TERMINAL_ORDER_STATES = frozenset({"Filled", "Cancelled", "ApiCancelled", "Inactive"})
 PNL_SETTLE_SECONDS = 2.0
+FILL_PNL_TIMEOUT = 30.0
+FILL_PNL_CONFIRM_TIMEOUT = 5.0
+PNL_FIELDS = ("daily", "unrealized", "realized")
+FILL_PNL_COMPONENT_TOLERANCE = Decimal("0.05")
 FUNDING_EVENTS = frozenset({
     "intent", "order", "order_status", "execution", "fee", "send_unknown", "funding_baseline",
+    "fill_pnl_held", "fill_pnl_confirmed",
 })
+_EXECUTION_REVISION = re.compile(r"([0-9a-fA-F]{8}\.[0-9a-fA-F]{8}\.[0-9a-fA-F]{2})\.(\d{2,})")
+OrderCheck = Callable[[int], None]
 
 
 class OrderWaitError(BrokerError):
@@ -52,10 +62,14 @@ class Reconciliation:
     missing_orders: tuple[Mapping[str, Any], ...]
     foreign_orders: tuple[Mapping[str, Any], ...]
     completed_orders_checked: bool = False
+    execution_issues: tuple[str, ...] = ()
 
     @property
     def clear(self) -> bool:
-        return self.snapshot.complete and not self.working_orders and not self.foreign_orders
+        return (
+            self.snapshot.complete and not self.working_orders and not self.foreign_orders
+            and not self.missing_orders and not self.execution_issues
+        )
 
 
 def money(value: Any) -> Decimal | None:
@@ -96,6 +110,30 @@ def now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _timestamp(value: Any) -> datetime | None:
+    try:
+        stamp = datetime.fromisoformat(value)
+        return stamp if stamp.utcoffset() is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _pnl_components(sample: Mapping[str, Any]) -> tuple[Decimal, Decimal, Decimal] | None:
+    daily, unrealized, realized = (money(sample.get(field)) for field in PNL_FIELDS)
+    if daily is None or unrealized is None or realized is None:
+        return None
+    return daily, unrealized, realized
+
+
+def _coherent_pnl(sample: Mapping[str, Any], reference: Mapping[str, Any]) -> bool:
+    current, before = _pnl_components(sample), _pnl_components(reference)
+    if current is None or before is None:
+        return False
+    daily, unrealized, realized = (value - old for value, old in zip(current, before, strict=True))
+    # Validate the transition, then use the original daily value for the loss limit.
+    return abs(daily - unrealized - realized) <= FILL_PNL_COMPONENT_TOLERANCE
+
+
 def mask_account_data(value: Any, account: str) -> Any:
     """Redact identifiers in metadata and provider text as well as account fields."""
     if isinstance(value, str):
@@ -133,6 +171,7 @@ class AccountSnapshot:
     executions: tuple[Mapping[str, Any], ...]
     pnl: Mapping[str, Any]
     errors: tuple[str, ...]
+    execution_issues: tuple[str, ...] = ()
 
     def value(self, tag: str, currency: str = "") -> AccountValue | None:
         return next((v for v in self.values if v.tag == tag and v.currency == currency), None)
@@ -148,6 +187,7 @@ class AccountSnapshot:
             session=self.session,
             sequence=self.sequence,
             status=self.status,
+            execution_issues=list(self.execution_issues),
             complete=self.complete,
             values=[asdict(v) for v in self.values],
             positions=copy_rows(self.positions),
@@ -178,6 +218,7 @@ class PaperBroker:
         max_order_value: float = 500,
         max_quantity: int = 1,
         settlement_policy: SettlementPolicy | None = None,
+        account_limits: AccountLimits | None = None,
     ) -> None:
         if not isinstance(readonly, bool) or not isinstance(paper_confirmed, bool):
             raise ValueError("readonly and paper_confirmed must be booleans")
@@ -198,6 +239,24 @@ class PaperBroker:
         self.max_order_value, self.max_quantity = cap, max_quantity
         self.session = uuid4().hex
         self.journal = Journal(journal)
+        if account_limits is not None:
+            lease = RunLease(self.journal.path, "funding")
+            try:
+                lease.acquire()
+                policies = [e["payload"] for e in self.journal.events(
+                    account, kinds={"account_limits"},
+                )]
+                if policies and policies[-1] != asdict(account_limits):
+                    raise BrokerError("Account limits differ from the durable journal policy")
+                if not policies:
+                    self.journal.append(
+                        self.session, account, now(), "account_limits", asdict(account_limits),
+                    )
+            except BaseException:
+                self.journal.close()
+                raise
+            finally:
+                lease.release()
         self._lock = RLock()
         self._changed = Condition(self._lock)
         self._commands = RLock()
@@ -205,10 +264,19 @@ class PaperBroker:
         self._values: dict[tuple[str, str], AccountValue] = {}
         self._positions: dict[int, dict[str, Any]] = {}
         self._orders: dict[str, dict[str, Any]] = {}
+        self._intent_keys: set[str] = set()
         self._observed_orders: set[str] = set()
         self._executions: dict[str, dict[str, Any]] = {}
+        self._execution_revisions: dict[str, tuple[int, str]] = {}
+        self._corrected_orders: set[str] = set()
         self._fees: dict[str, dict[str, Any]] = {}
         self._pnl: dict[str, Any] = {}
+        self._pnl_coherent_since: datetime | None = None
+        self._fill_pnl_order: str | None = None
+        self._fill_pnl_since: datetime | None = None
+        self._fill_pnl_deadline = 0.0
+        self._confirmed_fill_order: str | None = None
+        self._positions_at: datetime | None = None
         self._validated_pnl: dict[str, Any] = {}
         self._pnl_reference: tuple[Any, ...] | None = None
         self._pnl_candidate_reference: tuple[Any, ...] | None = None
@@ -238,6 +306,8 @@ class PaperBroker:
                 "fee",
                 "send_unknown",
                 "funding_baseline",
+                "fill_pnl_held",
+                "fill_pnl_confirmed",
             }:
                 self._apply(
                     event["kind"], event["payload"], event["received_at"],
@@ -290,6 +360,7 @@ class PaperBroker:
         max_order_value: float = 500,
         max_quantity: int = 1,
         settlement_policy: SettlementPolicy | None = None,
+        account_limits: AccountLimits | None = None,
     ) -> PaperBroker:
         from .trading.ibkr import BrokerAdapter
 
@@ -312,6 +383,7 @@ class PaperBroker:
                 max_order_value=max_order_value,
                 max_quantity=max_quantity,
                 settlement_policy=settlement_policy,
+                account_limits=account_limits,
             )
             adapter.subscribe(account)
             broker.wait_ready(timeout)
@@ -332,11 +404,20 @@ class PaperBroker:
     def _record(self, kind: str, payload: dict[str, Any], stamp: str | None = None) -> None:
         with self._changed:
             stamp = stamp or now()
+            key = self._confirmed_fill_order
+            if (kind == "pnl" and key is not None and payload.get("account", self.account)
+                == self.account
+                and payload.get("request_id") == self._pnl.get("request_id")
+                and not _coherent_pnl(payload, self._orders[key]["fill_pnl_reference"])):
+                self._record("fill_pnl_held", {"order_key": key}, stamp)
             sequence = self.journal.append(self.session, self.account, stamp, kind, payload)
+            was_pending = self._fill_pnl_order is not None
             self._apply(kind, payload, stamp)
             self._sequence = sequence
             self._applied_sequences.add(sequence)
             self._changed.notify_all()
+            if kind == "execution" and not was_pending and self._fill_pnl_order is not None:
+                self._record("fill_pnl_held", {"order_key": self._fill_pnl_order}, stamp)
 
     def _process(self) -> None:
         while True:
@@ -392,16 +473,25 @@ class PaperBroker:
             }
             if kind == "portfolio":
                 self._positions[p["con_id"]]["mark_received_at"] = stamp
+                self._positions[p["con_id"]]["mark_quantity"] = p.get("quantity")
         elif kind == "pnl":
+            same_generation = p.get("request_id") == self._pnl.get("request_id")
             unrealized = money(p.get("unrealized"))
             self._pnl_candidate_reference = (
                 self._flat_risk_reference(unrealized=unrealized)
                 if unrealized is not None
                 else None
             )
-            same_generation = p.get("request_id") == self._pnl.get("request_id")
+            if not same_generation:
+                self._pnl_coherent_since = None
+            if (key := self._fill_pnl_order) is not None:
+                if not _coherent_pnl(p, self._orders[key]["fill_pnl_reference"]):
+                    self._pnl_coherent_since = None
+                elif self._pnl_coherent_since is None:
+                    self._pnl_coherent_since = _timestamp(stamp)
             samples = self._pnl.get("valid_samples", 0) if same_generation else 0
-            validated = self._pnl.get("validated", False) if same_generation else False
+            validated = (same_generation and self._fill_pnl_order is None
+                         and self._pnl.get("validated", False))
             self._pnl = {
                 **p,
                 "received_at": stamp,
@@ -416,7 +506,8 @@ class PaperBroker:
                     self._pnl_reference = None
                 self._validated_pnl = dict(self._pnl)
         elif kind == "pnl_validated":
-            if p.get("request_id") == self._pnl.get("request_id"):
+            if self._fill_pnl_order is None and p.get("request_id") == self._pnl.get("request_id"):
+                self._confirmed_fill_order = None
                 self._pnl["validated"] = True
                 self._validated_pnl = dict(self._pnl)
                 current_reference = self._flat_risk_reference()
@@ -425,6 +516,16 @@ class PaperBroker:
                     if current_reference == self._pnl_candidate_reference
                     else None
                 )
+        elif kind == "fill_pnl_held":
+            self._hold_fill_pnl(p["order_key"], stamp)
+        elif kind == "fill_pnl_confirmed":
+            if p["order_key"] == self._fill_pnl_order:
+                self._fill_pnl_order = None
+                if (self._pnl.get("received_at") == p["sample_received_at"]
+                    and self._pnl.get("request_id") == p["request_id"]):
+                    self._confirmed_fill_order = p["order_key"]
+                    self._pnl["validated"] = True
+                    self._validated_pnl = dict(self._pnl)
         elif kind in {"intent", "order", "order_status", "send_unknown"}:
             if kind == "send_unknown" and "client_id" not in p:
                 origin = self._session_clients.get(source_session or self.session)
@@ -437,14 +538,35 @@ class PaperBroker:
             if kind == "order_status" and key not in self._orders:
                 return
             old = self._orders.get(key, {})
+            if kind == "intent":
+                self._intent_keys.add(key)
+            elif key in self._intent_keys and any(
+                old.get(k) and p.get(k) and old[k] != p[k]
+                for k in ("con_id", "order_ref", "perm_id", "side")
+            ):
+                self._funding_conflicts.add(f"Conflicting broker order identity: {key}")
+                return
             updated = {**old, **p, "received_at": stamp}
+            if key in self._intent_keys and not p.get("perm_id"):
+                updated["perm_id"] = old.get("perm_id")
+            if key in self._intent_keys and old and not p.get("order_ref"):
+                updated["order_ref"] = old["order_ref"]
             # Late Submitted must not erase confirmed terminal state or reduce fills.
             if old.get("status") in {"Filled", "Cancelled", "ApiCancelled"} and p.get(
                 "status"
             ) not in {"Filled", "Cancelled", "ApiCancelled"}:
                 updated["status"] = old["status"]
-            if money(old.get("filled")) is not None and money(p.get("filled")) is not None:
+            if (old.get("execution_correction") and kind in {"order", "order_status"}
+                and p.get("recovery_source") != "completed_orders"):
+                # Generic callbacks can replay pre-correction status after a completed download.
+                updated.update(filled=old["filled"], remaining="0", status=old["status"])
+            elif (not p.get("execution_correction") and money(old.get("filled")) is not None
+                  and money(p.get("filled")) is not None):
                 updated["filled"] = str(max(Decimal(old["filled"]), Decimal(p["filled"])))
+            if key in self._corrected_orders:
+                updated["average_fill_price"] = self._execution_average(
+                    key, money(updated.get("filled")),
+                )
             if (
                 money(updated.get("quantity")) is not None
                 and money(updated.get("filled")) is not None
@@ -453,59 +575,18 @@ class PaperBroker:
                     updated["status"] = "Filled"
                     updated["remaining"] = "0"
             updated_price = money(updated.get("average_fill_price"))
-            if updated_price is None or updated_price <= 0:
+            if key not in self._corrected_orders and (updated_price is None or updated_price <= 0):
                 old_price = money(old.get("average_fill_price"))
                 updated["average_fill_price"] = (
                     str(old_price) if old_price is not None and old_price > 0 else None
                 )
             self._orders[key] = updated
+            if kind == "intent" and "fill_pnl_reference" in p:
+                self._hold_fill_pnl(key, stamp)
             if kind == "order":
                 self._observed_orders.add(key)
         elif kind == "execution":
-            old_fill = self._executions.get(p["exec_id"])
-            if old_fill is not None and any(old_fill.get(k) != p.get(k) for k in (
-                "client_id", "order_id", "con_id", "quantity", "price", "side",
-                "currency", "asset_type", "multiplier", "broker_time",
-            )):
-                self._funding_conflicts.add(f"Conflicting execution revision: {p['exec_id']}")
-            self._executions[p["exec_id"]] = {
-                **p,
-                **self._fees.get(p["exec_id"], {}),
-                "first_received_at": old_fill["first_received_at"] if old_fill else stamp,
-                "received_at": stamp,
-            }
-            order_key = f"{p['client_id']}:{p['order_id']}"
-            self._observed_orders.add(order_key)
-            order = self._orders.get(order_key)
-            cumulative = money(p.get("cumulative_quantity"))
-            if order is not None and cumulative is not None:
-                order["filled"] = str(max(money(order.get("filled")) or Decimal(0), cumulative))
-                total = money(order.get("quantity"))
-                if total is not None:
-                    order["remaining"] = str(max(Decimal(0), total - Decimal(order["filled"])))
-                    if Decimal(order["filled"]) >= total:
-                        order["status"] = "Filled"
-                average = money(p.get("average_fill_price"))
-                if average is not None and average > 0 and cumulative == Decimal(order["filled"]):
-                    order["average_fill_price"] = str(average)
-                else:
-                    # Older journals lack broker cumulative-average prices. Derive
-                    # only when unique execution quantities reconcile exactly.
-                    fills = [
-                        e
-                        for e in self._executions.values()
-                        if e.get("client_id") == p["client_id"]
-                        and e.get("order_id") == p["order_id"]
-                    ]
-                    valid = [(money(e.get("quantity")), money(e.get("price"))) for e in fills]
-                    if all(q is not None and q > 0 and v is not None and v > 0 for q, v in valid):
-                        units = sum((q for q, _ in valid if q is not None), Decimal(0))
-                        cost = sum(
-                            (q * v for q, v in valid if q is not None and v is not None), Decimal(0)
-                        )
-                        if units > 0 and units == Decimal(order["filled"]):
-                            order["average_fill_price"] = str(cost / units)
-                order["received_at"] = stamp
+            self._apply_execution(p, stamp)
         elif kind == "fee":
             self._fees[p["exec_id"]] = p
             if p["exec_id"] in self._executions:
@@ -522,9 +603,12 @@ class PaperBroker:
                 if value.source == "account_summary_metadata"
             }
             self._positions.clear()
+            self._positions_at = None
             self._status = "synchronizing"
         elif kind == "barrier":
             self._barriers.add(p["name"])
+            if p["name"] == "positions":
+                self._positions_at = _timestamp(stamp)
             if (
                 not self._halted
                 and not self._fatal
@@ -545,12 +629,131 @@ class PaperBroker:
                 self._errors.append(p["message"])
                 self._errors = self._errors[-50:]
 
+    def _apply_execution(self, fill: dict[str, Any], stamp: str) -> None:
+        accepted, corrected = self._accept_execution(fill)
+        if not accepted:
+            return
+        exec_id = fill["exec_id"]
+        old = self._executions.get(exec_id)
+        self._executions[exec_id] = {
+            **fill, **self._fees.get(exec_id, {}),
+            "first_received_at": old["first_received_at"] if old else stamp,
+            "received_at": stamp,
+        }
+        key = f"{fill['client_id']}:{fill['order_id']}"
+        if corrected:
+            self._corrected_orders.add(key)
+        order = self._orders.get(key)
+        if order is not None and "fill_pnl_reference" in order and old is None:
+            if self._fill_pnl_order is None:
+                self._hold_fill_pnl(key, stamp)
+        cumulative = money(fill.get("cumulative_quantity"))
+        if order is None or cumulative is None:
+            return
+
+        reported = money(order.get("filled")) or Decimal(0)
+        if not order.get("execution_correction"):
+            reported = max(reported, cumulative)
+            order["filled"] = str(reported)
+        total = money(order.get("quantity"))
+        if total is not None:
+            if order.get("status") not in TERMINAL_ORDER_STATES:
+                order["remaining"] = str(max(Decimal(0), total - reported))
+            if reported >= total:
+                order["status"] = "Filled"
+        average = money(fill.get("average_fill_price"))
+        if key in self._corrected_orders:
+            # Broker averages may include superseded revisions.
+            order["average_fill_price"] = self._execution_average(key, reported)
+        elif average is not None and average > 0 and cumulative == reported:
+            order["average_fill_price"] = str(average)
+        elif (derived := self._execution_average(key, reported)) is not None:
+            order["average_fill_price"] = derived
+        order["received_at"] = stamp
+
+    def _accept_execution(self, fill: dict[str, Any]) -> tuple[bool, bool]:
+        """Normalize recognized IBKR execution revisions without combining their fills or fees."""
+        exec_id = fill["exec_id"]
+        same_id = self._executions.get(exec_id)
+        economic = ("quantity", "price", "broker_time")
+        identity = ("client_id", "order_id", "con_id", "side", "currency",
+                    "asset_type", "multiplier")
+        if same_id is not None and any(
+            same_id.get(k) != fill.get(k) for k in identity + economic
+        ):
+            self._funding_conflicts.add(f"Conflicting execution revision: {exec_id}")
+            return False, False
+        match = _EXECUTION_REVISION.fullmatch(exec_id)
+        if match is None:
+            return True, False
+        family, revision = match[1], int(match[2])
+        # A rollback to a previous callback is never applied, even during restart replay.
+        previous = self._execution_revisions.get(family)
+        if previous is None:
+            self._execution_revisions[family] = (revision, exec_id)
+            return True, revision > 1
+        old_revision, old_id = previous
+        old = self._executions[old_id]
+        if any(old.get(k) != fill.get(k) for k in identity) or (
+            old.get("order_ref") and fill.get("order_ref")
+            and old["order_ref"] != fill["order_ref"]
+        ):
+            self._funding_conflicts.add(f"Conflicting execution identity: {family}")
+            return False, False
+        if revision <= old_revision:
+            if revision == old_revision and exec_id != old_id:
+                self._funding_conflicts.add(f"Ambiguous execution revision: {family}")
+            return exec_id == old_id, False
+        del self._executions[old_id]
+        self._execution_revisions[family] = (revision, exec_id)
+        return True, True
+
+    def _execution_issues(self) -> tuple[str, ...]:
+        issues = set(self._funding_conflicts)
+        for key in self._corrected_orders:
+            order = self._orders.get(key)
+            if order is None or not str(order.get("order_ref", "")).startswith("pyibquant:"):
+                continue
+            units = self._execution_total(key)
+            if units is None or units != money(order.get("filled")):
+                issues.add(f"Corrected executions do not reconcile with order {key}")
+        return tuple(sorted(issues))
+
+    def _order_executions(self, key: str) -> list[dict[str, Any]]:
+        return [e for e in self._executions.values() if f"{e['client_id']}:{e['order_id']}" == key]
+
+    def _execution_total(self, key: str) -> Decimal | None:
+        totals = self._execution_totals(key)
+        return totals[0] if totals is not None else None
+
+    def _execution_average(self, key: str, expected: Decimal | None) -> str | None:
+        if expected is None or expected <= 0:
+            return None
+        totals = self._execution_totals(key)
+        if totals is None:
+            return None
+        quantity, cost = totals
+        return str(cost / quantity) if quantity == expected else None
+
+    def _execution_totals(self, key: str) -> tuple[Decimal, Decimal] | None:
+        total = cost = Decimal(0)
+        for fill in self._order_executions(key):
+            qty, price = money(fill.get("quantity")), money(fill.get("price"))
+            if qty is None or qty <= 0 or price is None or price <= 0:
+                return None
+            total += qty
+            cost += qty * price
+        return total, cost
+
     def snapshot(self) -> AccountSnapshot:
         with self._lock:
 
             def freeze(rows: Iterable[Mapping[str, Any]]) -> tuple[Mapping[str, Any], ...]:
                 return tuple(MappingProxyType(dict(r)) for r in rows)
 
+            pnl = dict(self._pnl)
+            if self._fill_pnl_order is not None:
+                pnl.update(validated=False, fill_pending=True)
             return AccountSnapshot(
                 self.account,
                 self.session,
@@ -561,8 +764,9 @@ class PaperBroker:
                 freeze(self._positions.values()),
                 freeze(self._orders.values()),
                 freeze(self._executions.values()),
-                MappingProxyType(dict(self._pnl)),
+                MappingProxyType(pnl),
                 tuple(self._errors) + ((self._fatal,) if self._fatal else ()),
+                self._execution_issues(),
             )
 
     def wait_ready(self, timeout: float = 20) -> AccountSnapshot:
@@ -589,6 +793,111 @@ class PaperBroker:
             self._changed.wait_for(lambda: self._sequence > after or self._closed, timeout)
             return self.snapshot()
 
+    def _hold_fill_pnl(self, key: str, stamp: str) -> None:
+        self._fill_pnl_order = key
+        self._fill_pnl_since = _timestamp(stamp)
+        self._fill_pnl_deadline = monotonic() + FILL_PNL_TIMEOUT
+        self._confirmed_fill_order = None
+        self._pnl_coherent_since = None
+        self._pnl["validated"] = False
+        self._pnl_reference = None
+
+    def _fill_evidence(self, key: str, at: datetime) -> tuple[tuple[Any, ...], datetime] | None:
+        order = self._orders[key]
+        if self._status != "ready" or order.get("status") not in TERMINAL_ORDER_STATES:
+            return None
+        filled, quantity = money(order.get("filled")), money(order.get("quantity"))
+        if filled is None or quantity is None or not 0 <= filled <= quantity:
+            return None
+        if order["status"] == "Filled" and filled != quantity:
+            return None
+        con_id = order["con_id"]
+        position = self._positions.get(con_id)
+        held = money(position.get("quantity")) if position is not None else Decimal(0)
+        ledger = self.strategy_ledger(order["tag"])
+        if not ledger.complete or held != dict(ledger.positions).get(con_id, 0):
+            return None
+        fills = self._order_executions(key)
+        if not fills:
+            cancelled = order["status"] in {"Cancelled", "ApiCancelled"}
+            rejected = order["status"] == "Inactive" and bool(order.get("reason"))
+            if (cancelled or rejected) and self._fill_pnl_since is not None:
+                return (held, ()), self._fill_pnl_since
+            return None
+        if held:
+            if (position is None or (money(position.get("market_price")) or 0) <= 0
+                or money(position.get("mark_quantity")) != held):
+                return None
+            observed = _timestamp(position.get("mark_received_at"))
+        else:
+            observed = (_timestamp(position.get("received_at")) if position is not None
+                        else self._positions_at)
+        execution_times = [_timestamp(fill.get("first_received_at")) for fill in fills]
+        if observed is None or self._fill_pnl_since is None or not (
+            self._fill_pnl_since <= observed <= at
+            and (at - observed).total_seconds() <= 15
+            and all(stamp is not None and stamp <= observed for stamp in execution_times)
+        ):
+            return None
+        signature = held, tuple(sorted(
+            (fill["exec_id"], fill["quantity"], fill["price"]) for fill in fills
+        ))
+        return signature, observed
+
+    def confirm_fill_pnl(self, *, at: datetime | None = None, retry: bool = False) -> bool:
+        """Hold submissions until terminal fills, holdings and renewed P&L agree."""
+        with self._commands:
+            with self._changed:
+                key = self._fill_pnl_order
+                if key is None:
+                    return True
+                if retry:
+                    self._fill_pnl_deadline = monotonic() + FILL_PNL_TIMEOUT
+                if monotonic() >= self._fill_pnl_deadline:
+                    raise BrokerError("Order P&L confirmation timed out; reconcile before resuming")
+                proof = self._fill_evidence(key, at or datetime.now(UTC))
+                if proof is None:
+                    return False
+                evidence, observed = proof
+                self._pnl_coherent_since = None
+                previous_request = self._pnl.get("request_id")
+            try:
+                request_id = self._adapter.request_pnl(self.account)
+            except Exception as exc:
+                self._fill_pnl_deadline = 0
+                raise BrokerError("Unable to request fresh post-order P&L") from exc
+            if type(request_id) is not int or (
+                type(previous_request) is int and request_id <= previous_request
+            ):
+                self._fill_pnl_deadline = 0
+                raise BrokerError("Broker did not start a fresh post-order P&L subscription")
+            deadline = min(self._fill_pnl_deadline, monotonic() + FILL_PNL_CONFIRM_TIMEOUT)
+            with self._changed:
+                while monotonic() < deadline:
+                    checked = at or datetime.now(UTC)
+                    if self._closed or self._status in {"failed", "disconnected"}:
+                        raise BrokerError("Account disconnected during order P&L confirmation")
+                    proof = self._fill_evidence(key, checked)
+                    if proof is None or proof[0] != evidence:
+                        self._fill_pnl_deadline = 0
+                        raise BrokerError("Fill evidence changed during P&L confirmation")
+                    received = _timestamp(self._pnl.get("received_at"))
+                    first = self._pnl_coherent_since
+                    if (
+                        self._pnl.get("request_id") == request_id
+                        and received is not None and first is not None and observed <= first
+                        and 0 <= (checked - received).total_seconds() <= 15
+                        and (received - first).total_seconds() >= PNL_SETTLE_SECONDS
+                    ):
+                        self._record("fill_pnl_confirmed", dict(
+                            order_key=key, request_id=request_id,
+                            sample_received_at=self._pnl["received_at"], daily=self._pnl["daily"],
+                        ), checked.isoformat())
+                        return True
+                    self._changed.wait(max(0, deadline - monotonic()))
+                self._fill_pnl_deadline = 0
+            raise BrokerError("Fresh post-order P&L confirmation timed out; orders remain blocked")
+
     def refresh_pnl(self, *, timeout: float = 5, renew: bool = True) -> AccountSnapshot:
         """Request a new P&L subscription sample without sending any orders.
 
@@ -610,6 +919,8 @@ class PaperBroker:
             raise ValueError("renew must be a boolean")
         with self._commands:
             with self._lock:
+                if self._fill_pnl_order is not None:
+                    raise BrokerError("Pending post-order P&L confirmation")
                 if self._closed or self._status != "ready" or not self._adapter.isConnected():
                     raise BrokerError("Cannot refresh P&L while broker state is uncertain")
                 previous_nonzero = any(
@@ -828,6 +1139,8 @@ class PaperBroker:
             raise ValueError("timeout must be positive and finite")
         with self._commands:
             with self._lock:
+                if self._fill_pnl_order is not None:
+                    raise BrokerError("Pending post-order P&L confirmation")
                 reference = self._pnl_reference
                 trusted = dict(self._validated_pnl)
             if reference is None and self._prior_flat_risk is not None:
@@ -999,7 +1312,7 @@ class PaperBroker:
                         blocked.append("Legacy fills/settlements require reconciliation first")
                 except (KeyError, ValueError, TypeError, InvalidOperation) as exc:
                     blocked.append(f"Invalid legacy funding coverage: {exc}")
-            blocked.extend(sorted(self._funding_conflicts))
+            blocked.extend(self._execution_issues())
             reserved = sum(
                 ((money(o.get("limit_price")) or Decimal(0))
                  * (money(o.get("remaining")) or Decimal(0))
@@ -1063,6 +1376,58 @@ class PaperBroker:
             order.get("order_ref", "")
         ).startswith("pyibquant:")
 
+    def account_risk(self) -> dict[str, Any]:
+        """Read durable stop and daily journal-wide budgets."""
+        return account_risk(self.journal.events(self.account, kinds=RISK_EVENTS))
+
+    def halt_orders(self, reason: str) -> None:
+        """Latch a journal-wide submission stop without canceling or liquidating."""
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("An account stop reason is required")
+        # Share the final order submission boundary, but never queue behind
+        # network refresh, contract resolution or reconciliation on _commands.
+        lease = RunLease(self.journal.path, "funding")
+        lease.acquire(wait=True)
+        try:
+            with self._lock, self.journal.lock:
+                if self._closed:
+                    raise BrokerError("Broker is closed")
+                self._record("account_order_stop", {"reason": reason})
+        finally:
+            lease.release()
+
+    def rearm_orders(self, reason: str) -> None:
+        """Explicitly clear the stop after fresh reconciliation; budgets still apply."""
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("An account rearm reason is required")
+        # Capture the journal cursor before waiting for any in-flight commands.
+        # Reasons and timestamps cannot distinguish repeated emergency stops.
+        with self.journal.lock:
+            if self.readonly or self._closed:
+                raise BrokerError("Rearming requires an explicitly enabled paper broker")
+            cursor = self.journal.events(self.account)[-1]["sequence"]
+        lease = RunLease(self.journal.path, "funding")
+        with self._commands:
+            report = self.reconcile()
+            if not report.clear:
+                raise BrokerError("Resolve working or uncertain orders before rearming")
+            lease.acquire()
+            try:
+                with self._lock:
+                    for event in self.journal.events(self.account):
+                        kind, seq = event["kind"], event["sequence"]
+                        if seq > cursor and kind in {"account_order_stop", "account_order_rearm"}:
+                            raise BrokerError("Account stop changed during rearm; review it again")
+                        if kind in FUNDING_EVENTS and (
+                            seq not in self._applied_sequences or seq > report.snapshot.sequence
+                        ):
+                            raise BrokerError("Funding changed; reopen and reconcile before rearm")
+                    if self._status != "ready" or self._fatal:
+                        raise BrokerError("Broker is not synchronized")
+                    self._record("account_order_rearm", {"reason": reason})
+            finally:
+                lease.release()
+
     def submit_limit(
         self,
         symbol: str,
@@ -1072,11 +1437,13 @@ class PaperBroker:
         *,
         tag: str = "manual",
         key: str | None = None,
+        _check: OrderCheck | None = None,
     ) -> int:
         """Submit a bounded USD equity DAY limit order, returning an ID, not a fill."""
         if limit_price is None:
             raise ValueError("A limit order requires a price")
-        return self._submit_equity(symbol, side, quantity, limit_price, tag=tag, key=key)
+        return self._submit_equity(symbol, side, quantity, limit_price, tag=tag, key=key,
+                                   check=_check)
 
     def close_position_market(
         self,
@@ -1102,6 +1469,7 @@ class PaperBroker:
         *,
         tag: str = "manual",
         key: str | None = None,
+        check: OrderCheck | None = None,
     ) -> int:
         price = money(limit_price)
         if not isinstance(tag, str) or len(tag) > 100:
@@ -1153,20 +1521,20 @@ class PaperBroker:
                     held = money(self._positions.get(contract.conId, {}).get("quantity", 0))
                     if held is None or held < quantity:
                         raise BrokerError("Sell exceeds reconciled holdings; shorting is disabled")
-            return self._send_intent(contract, symbol.upper(), side, quantity, price, tag, key)
+            return self._send_intent(contract, symbol.upper(), side, quantity, price, tag, key,
+                                     check=check)
 
     def _send_intent(
         self, contract: Any, symbol: str, side: str, quantity: int, price: Decimal | None,
-        tag: str, key: str | None, metadata: dict[str, Any] | None = None,
+        tag: str, key: str | None, metadata: dict[str, Any] | None = None, *,
+        check: OrderCheck | None = None,
     ) -> int:
         """Serialize account cash commitments across local broker processes."""
-        from .trading.checkpoint import RunLease
-
         lease = RunLease(self.journal.path, "funding")
         with self._commands:
             lease.acquire()
             try:
-                history = self.journal.events(self.account)
+                history = self.journal.events(self.account, kinds=FUNDING_EVENTS | RISK_EVENTS)
                 if any(e["kind"] in FUNDING_EVENTS and e["sequence"] not in self._applied_sequences
                        for e in history):
                     raise BrokerError(
@@ -1181,14 +1549,25 @@ class PaperBroker:
                     raise BrokerError(
                         "Funding journal changed; reopen and reconcile before sending"
                     )
+                multiplier = contract_multiplier(metadata or {})
+                notional = price * quantity * multiplier if (
+                    price is not None and multiplier is not None
+                ) else None
+                intent_at = datetime.now(UTC)
+                reason = order_risk_reason(
+                    account_risk(history, at=intent_at), notional=notional, submitting=True,
+                )
+                if reason is not None:
+                    raise BrokerError(reason)
                 return self._send_funded_intent(contract, symbol, side, quantity, price, tag, key,
-                                                metadata)
+                                                metadata, check, intent_at)
             finally:
                 lease.release()
 
     def _send_funded_intent(
         self, contract: Any, symbol: str, side: str, quantity: int, price: Decimal | None,
-        tag: str, key: str | None, metadata: dict[str, Any] | None,
+        tag: str, key: str | None, metadata: dict[str, Any] | None, check: OrderCheck | None,
+        intent_at: datetime,
     ) -> int:
         """Shared durable identity/send boundary for validated equity and option orders."""
         if not isinstance(tag, str) or len(tag) > 100:
@@ -1196,9 +1575,26 @@ class PaperBroker:
         if key is not None and (not key or len(key) > 40 or not key.isascii()):
             raise ValueError("key must contain 1–40 ASCII characters")
         with self._lock:
+            if self._fatal or self._status != "ready" or not self._adapter.isConnected():
+                raise BrokerError("Broker is not synchronized")
+            if self._fill_pnl_order is not None:
+                raise BrokerError("Pending post-order P&L confirmation")
+            if any(o.get("status") not in TERMINAL_ORDER_STATES for o in self._orders.values()):
+                raise BrokerError("Resolve the outstanding working order before submitting another")
+            if issues := self._execution_issues():
+                raise BrokerError("Reconcile execution corrections before sending: " + issues[0])
             order_ref = "pyibquant:" + (key or uuid4().hex)
             if any(o.get("order_ref") == order_ref for o in self._orders.values()):
                 raise BrokerError("Order idempotency key already exists")
+            fill_risk = {}
+            if check is not None:
+                check(contract.conId)
+                reference = _pnl_components(self._pnl)
+                if reference is None or not self._pnl.get("validated"):
+                    raise BrokerError("Runner submission requires validated account P&L components")
+                fill_risk["fill_pnl_reference"] = {
+                    field: str(value) for field, value in zip(PNL_FIELDS, reference, strict=True)
+                }
             if side == "BUY":
                 try:
                     self.settlement_policy.settlement_date(
@@ -1230,6 +1626,8 @@ class PaperBroker:
                 if self._funding_baseline is None and side == "BUY":
                     raise BrokerError("Legacy fills/settlements require reconciliation first")
             oid = self._adapter.allocate_id()
+            if f"{self._adapter.client_id}:{oid}" in self._orders:
+                raise BrokerError("Broker reused an order ID; reconcile before submitting")
             self._record("intent", dict(
                 order_id=oid, client_id=self._adapter.client_id, account=self.account,
                 order_ref=order_ref, tag=tag, con_id=contract.conId, symbol=symbol,
@@ -1238,8 +1636,9 @@ class PaperBroker:
                 order_type="LMT" if price is not None else "MKT",
                 filled="0", remaining=str(quantity), status="PendingSubmit",
                 fee_allowance=str(self.settlement_policy.fee_allowance),
+                **fill_risk,
                 **({"asset_type": "STK", "currency": "USD"} | (metadata or {})),
-            ))
+            ), intent_at.isoformat())
         try:
             self._adapter.send_order(oid, contract, side, quantity, price, self.account, order_ref)
         except Exception as exc:
@@ -1251,22 +1650,25 @@ class PaperBroker:
 
     def submit_option_limit(
         self, selector: Option, side: str, quantity: int, limit_price: float, *, quote: Quote,
-        tag: str, key: str | None = None,
+        tag: str, key: str | None = None, _check: OrderCheck | None = None,
     ) -> int:
         """Bounded USD long-option DAY limit; fresh exact quote and tick rule required."""
         from .trading.option_order import submit_option_limit
 
         return submit_option_limit(self, selector, side, quantity, limit_price,
-                                   quote=quote, tag=tag, key=key)
+                                   quote=quote, tag=tag, key=key, check=_check)
 
     def cancel(self, order_id: int) -> None:
-        with self._commands, self._lock:
-            order = self._orders.get(f"{self._adapter.client_id}:{order_id}")
-            if self.readonly or self._closed or not order or not self._owned(order):
-                raise BrokerError("Only this broker client's owned paper orders can be canceled")
-            if order.get("status") in TERMINAL_ORDER_STATES:
-                return
-            self._record("cancel_requested", dict(order_id=order_id))
+        with self._commands:
+            with self._lock:
+                order = self._orders.get(f"{self._adapter.client_id}:{order_id}")
+                if self.readonly or self._closed or not order or not self._owned(order):
+                    raise BrokerError(
+                        "Only this broker client's owned paper orders can be canceled"
+                    )
+                if order.get("status") in TERMINAL_ORDER_STATES:
+                    return
+                self._record("cancel_requested", dict(order_id=order_id))
             self._adapter.cancel_order(order_id)
 
     def refresh(self) -> AccountSnapshot:
@@ -1315,7 +1717,9 @@ class PaperBroker:
                     for o in snap.orders
                     if o.get("status") not in TERMINAL_ORDER_STATES and not self._owned(o)
                 )
-                result = Reconciliation(snap, working, missing, foreign, completed_checked)
+                result = Reconciliation(
+                    snap, working, missing, foreign, completed_checked, snap.execution_issues,
+                )
                 self._record(
                     "reconciliation",
                     dict(
@@ -1324,6 +1728,7 @@ class PaperBroker:
                         foreign=len(foreign),
                         clear=result.clear,
                         completed_orders_checked=completed_checked,
+                        execution_issues=list(result.execution_issues),
                     ),
                 )
                 return result
@@ -1337,7 +1742,14 @@ class PaperBroker:
             perm = row.get("perm_id")
             if not isinstance(perm, int) or isinstance(perm, bool) or perm <= 0:
                 continue
-            candidates = [o for o in self._orders.values() if o.get("perm_id") == perm]
+            candidates = [
+                o for key, o in self._orders.items()
+                if key in self._intent_keys
+                and (o.get("perm_id") == perm or (
+                    not o.get("perm_id") and all(row.get(k) == o.get(k) for k in
+                        ("client_id", "order_id", "order_ref", "con_id", "side"))
+                ))
+            ]
             if not candidates:
                 continue  # No adoption of an external or historically unbound order.
             if len(candidates) != 1:
@@ -1352,11 +1764,17 @@ class PaperBroker:
                 continue  # Inactive/unknown status alone is not safe cancellation evidence.
             quantity, filled = money(old.get("quantity")), money(row.get("filled"))
             previous = money(old.get("filled"))
+            key = f"{old['client_id']}:{old['order_id']}"
+            corrected = (
+                key in self._corrected_orders and previous is not None and filled is not None
+                and filled < previous and self._execution_total(key) == filled
+            )
             if (
                 quantity is None or quantity <= 0 or filled is None or filled < 0
-                or filled > quantity or (previous is not None and filled < previous)
+                or filled > quantity or (previous is not None and filled < previous
+                                         and not corrected)
                 or (status == "Filled" and filled != quantity)
-                or (old.get("status") == "Filled" and status != "Filled")
+                or (old.get("status") == "Filled" and status != "Filled" and not corrected)
             ):
                 raise BrokerError("Completed-order fill quantity conflicts; reconcile manually")
             # TWS can report zero totalQuantity for filled records. Keep durable
@@ -1368,7 +1786,8 @@ class PaperBroker:
                 completed_status=row.get("completed_status"),
                 recovery_source="completed_orders",
             )
-            key = f"{old['client_id']}:{old['order_id']}"
+            if corrected:
+                update["execution_correction"] = True
             if key in updates and updates[key] != update:
                 raise BrokerError("Conflicting duplicate completed-order records")
             updates[key] = update
@@ -1376,13 +1795,17 @@ class PaperBroker:
 
     def strategy_ledger(self, tag: str) -> StrategyLedger:
         """Audit recorded strategy fills; cash flow is not marked-to-market P&L."""
-        snap = self.snapshot()
-        return strategy_ledger(tag, snap.orders, snap.executions)
+        return self._strategy_ledger(tag, self.snapshot())
+
+    @staticmethod
+    def _strategy_ledger(tag: str, snapshot: AccountSnapshot) -> StrategyLedger:
+        ledger = strategy_ledger(tag, snapshot.orders, snapshot.executions)
+        return replace(ledger, issues=ledger.issues + snapshot.execution_issues)
 
     def export_strategy(self, tag: str, path: str | Path) -> Path:
         """Save a masked strategy audit, including actual fills and missing-data issues."""
         snap = self.snapshot()
-        ledger = strategy_ledger(tag, snap.orders, snap.executions)
+        ledger = self._strategy_ledger(tag, snap)
         from .trading.run_performance import run_reports
 
         summary = next(

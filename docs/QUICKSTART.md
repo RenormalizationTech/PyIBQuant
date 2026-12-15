@@ -4,9 +4,12 @@
 
 ## 1. Install from this checkout
 
-Python 3.11+ is required. From the repository root:
+Use Python 3.11 or later. If you already have the repository, open its root
+directory and skip the first two commands. These examples use macOS or Linux.
 
 ```sh
+git clone https://github.com/RenormalizationTech/PyIBQuant.git
+cd PyIBQuant
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .

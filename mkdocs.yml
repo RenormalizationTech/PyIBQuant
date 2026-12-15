@@ -27,16 +27,22 @@ extra_css:
 
 nav:
   - Home: README.md
-  - Quick start: QUICKSTART.md
-  - Yahoo Finance (no TWS): YAHOO.md
+  - Get started:
+      - Quick start: QUICKSTART.md
+      - Yahoo Finance: YAHOO.md
+  - Research:
+      - Backtesting: BACKTESTING.md
+      - Comparing results: COMPARISON.md
+      - Strategy validation: STRATEGY_LAB.md
+  - Paper trading:
+      - Setup and recovery: WORKFLOWS.md
+      - Programmable strategies: PROGRAMMABLE_PAPER.md
+      - Dashboard and reports: DASHBOARD.md
   - API reference:
       - Market data and datasets: API.md
       - Research and simulation: RESEARCH.md
       - Paper accounts and runners: PAPER_TRADING.md
-  - Backtesting guide: BACKTESTING.md
-  - Strategy validation checklist: STRATEGY_LAB.md
-  - Manual testing: MANUAL_TESTING.md
-  - Paper operating guide: WORKFLOWS.md
+  - Manual checks: MANUAL_TESTING.md
 
 plugins:
   - search

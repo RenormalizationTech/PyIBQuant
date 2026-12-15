@@ -4,173 +4,47 @@ from __future__ import annotations
 
 import csv
 import json
-from datetime import datetime
+from datetime import UTC, datetime
+from functools import cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.resources import files
 from pathlib import Path
+from string import Template
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from .run_performance import run_reports
+from .risk import account_risk, order_risk_reason
+from .run_performance import UNRECONCILED_PAPER, run_reports
 
 if TYPE_CHECKING:
     from ..broker import AccountSnapshot, PaperBroker
+    from .controls import PaperControls
 
 
-DOCUMENT = r"""<!doctype html><html lang="en"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PyIBQuant · Paper account</title><style>
-:root{color-scheme:dark;font:15px system-ui;background:#111827;color:#e5e7eb}
-body{max-width:1200px;margin:32px auto;padding:0 24px}h1{font-size:26px}
-small,.muted{color:#9ca3af}header{display:flex;justify-content:space-between;gap:20px}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
-.card,section{background:#1f2937;border:1px solid #374151;border-radius:10px;padding:16px}
-.card b{display:block;font-size:22px;margin-top:8px}section{margin-top:20px}
-canvas{width:100%;height:220px;display:block}table{width:100%;border-collapse:collapse;
-font-size:13px}td,th{text-align:left;padding:9px;border-bottom:1px solid #374151}
-.scroll{overflow:auto}.warning{color:#fbbf24}button{color:inherit;background:#374151;
-border:0;border-radius:6px;padding:8px 12px;cursor:pointer}#errors{white-space:pre-wrap}
-select{max-width:100%;color:inherit;background:#374151;padding:10px;border:0;border-radius:6px}
-</style><body><header><div><small>PYIBQUANT / PAPER TRADING</small>
-<h1>Account performance</h1><p id="status"></p></div><div><button onclick="location.reload()">
-Refresh</button><p id="mode" class="muted"></p></div></header><div id="cards" class="cards"></div>
-<p class="muted">Account totals include existing and manual positions. Changes in account value
-are not strategy profit. Broker daily P&amp;L resets; history begins at observation.
-Gaps and session boundaries break lines. Times below use your browser timezone.</p>
-<section><h2>Funding and settlement</h2>
-<p id="funding-status" class="warning"></p><p id="funding-policy" class="muted"></p>
-<div id="settlements" class="scroll"></div></section>
-<section><h2>Net liquidation value</h2><canvas id="value"></canvas></section>
-<section><h2>Cash balance</h2><canvas id="cash"></canvas></section>
-<section><h2>Broker P&amp;L · daily / unrealized / realized</h2>
-<p><span style="color:#60a5fa">Daily</span> · <span style="color:#34d399">Unrealized</span> ·
-<span style="color:#fbbf24">Realized</span></p><canvas id="pnl"></canvas></section>
-<section><h2>Strategy runs</h2><p class="muted">Only tagged algorithmic fills belong to a run.
-Manual positions and the starting-share close remain outside these results. FIFO costs include
-known USD commissions. Open P&amp;L uses last observed portfolio marks, not current quotes.
-Drawdown is in dollars over observed points; no return percentage or starting capital
-is inferred.</p>
-<div id="runs" class="scroll"></div><p><label for="run-select">Inspect run </label>
-<select id="run-select"></select></p><p id="run-status" class="muted"></p>
-<p id="run-config" class="muted"></p>
-<div id="run-cards" class="cards"></div><h3>Run P&amp;L · net / realized</h3>
-<canvas id="run-pnl"></canvas><h3>Owned gross exposure · last observed marks</h3>
-<canvas id="run-exposure"></canvas><h3>Run orders</h3><div id="run-orders" class="scroll"></div>
-<h3>Owned quantities and observed marks</h3><div id="run-positions" class="scroll"></div>
-<h3>Run executions and fees</h3><div id="run-fills" class="scroll"></div>
-<p id="run-issues" class="warning"></p></section>
-<section><h2>Positions</h2><div id="positions" class="scroll"></div></section>
-<section><h2>Orders · observed clients only</h2><div id="orders" class="scroll"></div></section>
-<section><h2>Executions and fees</h2><div id="executions" class="scroll"></div></section>
-<section><h2>Data status</h2><p class="muted">Account fields update independently;
-receipt time does not prove a fresh exchange price. Unavailable values remain blank.
-Account-wide order snapshots do not grant control of other clients' orders.</p>
-<div id="fields" class="scroll"></div><p id="errors" class="warning"></p></section>
-<script>const initial=__DATA__;const live=__LIVE__;
-const fmt=x=>x===null||x===undefined?'—':
-Number(x).toLocaleString(undefined,{maximumFractionDigits:2});
-function table(id,rows,keys){const el=document.getElementById(id);el.replaceChildren();
-if(!rows.length){el.textContent='None observed';return}const t=document.createElement('table');
-const head=t.createTHead().insertRow();keys.forEach(k=>{const c=document.createElement('th');
-c.textContent=k.replaceAll('_',' ');head.append(c)});const body=t.createTBody();
-rows.forEach(r=>{const tr=body.insertRow();keys.forEach(k=>{const td=tr.insertCell();
-let v=r[k];if(v&&(k.endsWith('_at')||k==='mark_time')&&Number.isFinite(Date.parse(v)))
-v=new Date(v).toLocaleString();td.textContent=v??'—'})});el.append(t)}
-function chart(id,points,fields){const c=document.getElementById(id),ratio=devicePixelRatio||1;
-c.width=c.clientWidth*ratio;c.height=220*ratio;const g=c.getContext('2d');g.scale(ratio,ratio);
-const w=c.clientWidth,h=220,colors=['#60a5fa','#34d399','#fbbf24'];
-const valid=points.flatMap(p=>fields.map(k=>p[k])).filter(x=>x!==null&&Number.isFinite(Number(x)));
-if(!valid.length){g.fillStyle='#9ca3af';g.fillText('Waiting for broker observations',20,35);return}
-let lo=Infinity,hi=-Infinity;
-valid.forEach(v=>{lo=Math.min(lo,Number(v));hi=Math.max(hi,Number(v))});
-if(lo===hi){lo-=1;hi+=1}const x0=Date.parse(points[0].time),x1=Date.parse(points.at(-1).time);
-const X=p=>70+(Date.parse(p.time)-x0)/(x1-x0||1)*(w-90),Y=v=>180-(v-lo)/(hi-lo)*155;
-g.font='12px system-ui';g.fillStyle='#9ca3af';g.fillText(fmt(hi),4,20);g.fillText(fmt(lo),4,180);
-g.fillText(new Date(x0).toLocaleString(),70,210);
-g.textAlign='right';g.fillText(new Date(x1).toLocaleTimeString(),w-10,210);g.textAlign='left';
-fields.forEach((k,j)=>{g.strokeStyle=colors[j];g.lineWidth=1.6;g.beginPath();let prev=null;
-points.forEach(p=>{if(p[k]===null||!Number.isFinite(Number(p[k]))){prev=null;return}
-const x=X(p),y=Y(Number(p[k]));if(!prev||prev.session!==p.session||p.gap)g.moveTo(x,y);
-else g.lineTo(x,y);prev=p});g.stroke();const last=points.findLast(p=>p[k]!==null);
-if(last){g.fillStyle=colors[j];g.beginPath();g.arc(X(last),Y(Number(last[k])),3,0,7);g.fill()}})}
-let selectedRun=null;
-function drawRuns(d){const rows=d.runs??[],select=document.getElementById('run-select');
-table('runs',rows,['run_id','symbol','mode','status','order_count','execution_count','realized_pnl',
-'unrealized_pnl','net_pnl','commissions','observed_drawdown']);
-if(!rows.some(r=>r.run_id===selectedRun))
-selectedRun=(rows.findLast(r=>r.execution_count>0)??rows.at(-1))?.run_id??null;
-select.replaceChildren();rows.forEach(r=>{const option=document.createElement('option');
-option.value=r.run_id;option.textContent=
-`${r.symbol} · ${new Date(r.started_at).toLocaleString()} · ${r.run_id.slice(0,10)}`;
-option.selected=r.run_id===selectedRun;select.append(option)});
-const r=rows.find(r=>r.run_id===selectedRun),cards=document.getElementById('run-cards');
-cards.replaceChildren();document.getElementById('run-status').textContent=r?
-`${r.status} · ${r.mark_status} · ${r.complete?'fills reconciled':'incomplete attribution'}`+
-`${r.last_pause_reason?' · last pause: '+r.last_pause_reason:''}`:
-'No algorithmic runs recorded';
-document.getElementById('run-config').textContent=r?
-`SMA window: ${r.config.window??'unknown'} · target shares: ${r.config.quantity??'unknown'} · `+
-`order limit: ${r.config.max_orders??'unknown'} · account session-loss limit: `+
-`${fmt(r.config.max_session_loss)} USD · `+
-`${r.checkpoint_version?'checkpoint recorded':'legacy; reporting only'}`:'';
-[['Net P&L',r?.net_pnl],['Realized P&L',r?.realized_pnl],['Unrealized P&L',r?.unrealized_pnl],
-['Commissions',r?.commissions],['Gross exposure',r?.gross_exposure],
-['Observed drawdown ($)',r?.observed_drawdown]].forEach(([label,value])=>{
-const div=document.createElement('div');div.className='card';
-const small=document.createElement('small');small.textContent=label;
-const b=document.createElement('b');b.textContent=fmt(value);
-div.append(small,b);cards.append(div)});
-chart('run-pnl',r?.points??[],['net','realized']);
-chart('run-exposure',r?.points??[],['exposure']);
-table('run-orders',r?.orders??[],['order_id','client_id','symbol','side','quantity','status','filled']);
-table('run-positions',r?.positions??[],['con_id','quantity','mark','mark_time']);
-table('run-fills',r?.executions??[],['exec_id','side','quantity','price','commission','fee_currency']);
-document.getElementById('run-issues').textContent=(r?.issues??[]).join('\n')}
-let current=initial;function draw(d){current=d;const s=d.snapshot;
-document.getElementById('status').textContent=`${s.account} · ${s.status} · `+
-`${s.complete?'download complete':'incomplete/stale'} · ${d.currency??'unknown currency'}`;
-document.getElementById('mode').textContent=live?
-'Live observer · updates every 3 seconds':'Saved report';
-const cards=document.getElementById('cards');cards.replaceChildren();
-[['Net liquidation',d.latest.value],['Cash',d.latest.cash],['Settled cash',d.latest.settled],
-['Unsettled cash (estimate)',d.funding.unsettled_estimate],
-['Pending buys (estimate)',d.funding.pending_buy_estimate],
-['Cash budget',d.funding.usable],
-['Buying power',d.latest.buying_power],['Available funds',d.latest.available],
-['Daily P&L',s.pnl.validated===false?null:s.pnl.daily]]
-.forEach(([label,v])=>{const div=document.createElement('div');div.className='card';
-const title=document.createElement('small');title.textContent=label;
-const b=document.createElement('b');
-b.textContent=fmt(v);div.append(title,b);cards.append(div)});
-const f=d.funding;
-document.getElementById('funding-status').textContent=(f.blocked_reasons??[]).join(' · ');
-document.getElementById('funding-policy').textContent=f.cash_ceiling===undefined?
-'No local settlement baseline recorded':
-`Local cash ceiling ${fmt(f.cash_ceiling)} · fee reserve ${fmt(f.fee_reserve)} · `+
-`unsettled sales ${fmt(f.local_unsettled)} · policy ${f.settlement_policy?.version??'unknown'}`;
-table('settlements',f.settlement_obligations??[],
-['exec_id','currency','gross','trade_date','settlement_date','released']);
-chart('value',d.points,['value']);chart('cash',d.points,['cash']);
-chart('pnl',d.points,['daily','unrealized','realized']);
-drawRuns(d);
-table('positions',s.positions,['symbol','local_symbol','asset_type','multiplier','quantity',
-'average_cost','market_value',
-'unrealized_pnl','currency']);table('orders',s.orders,['order_id','client_id','symbol','local_symbol',
-'multiplier','side',
-'quantity','limit_price','status','filled','remaining','tag']);table('executions',s.executions,
-['exec_id','symbol','local_symbol','multiplier','side','quantity','price','commission',
-'fee_currency','broker_time']);
-table('fields',s.values.filter(v=>['NetLiquidation','TotalCashValue','SettledCash',
-'BuyingPower','AvailableFunds','AccountType','SettledCashByDate'].includes(v.tag)),
-['tag','currency','value','received_at','source']);document.getElementById('errors').textContent=s.errors.join('\n')}
-draw(initial);document.getElementById('run-select').addEventListener('change',e=>{
-selectedRun=e.target.value;drawRuns(current)});
-addEventListener('resize',()=>draw(current));if(live)setInterval(async()=>{
-try{const r=await fetch('/data',{cache:'no-store'});if(!r.ok)throw Error(r.status);
-draw(await r.json())}
-catch(e){document.getElementById('status').textContent=
-'Observer unreachable · displayed data is stale'}
-},3000);</script></body></html>"""
+def _recorded_status(events: list[dict[str, Any]], snapshot: AccountSnapshot) -> str:
+    if snapshot.status not in {"offline", "closed"}:
+        return snapshot.status
+    barriers: set[str] = set()
+    status = "synchronizing"
+    for event in events:
+        if event["session"] != snapshot.session:
+            continue
+        kind, details = event["kind"], event["payload"]
+        if kind == "sync" and status not in {"disconnected", "failed"}:
+            barriers.intersection_update({"summary"})
+            status = "synchronizing"
+        elif kind == "barrier":
+            barriers.add(details["name"])
+            if status == "synchronizing" and {
+                "account", "summary", "positions", "orders", "executions",
+            } <= barriers:
+                status = "ready"
+        elif kind == "disconnected" or (kind == "error" and details.get("fatal")):
+            status = "disconnected" if kind == "disconnected" else "failed"
+        elif kind == "closed" and status == "ready":
+            status = "closed"
+    return status
 
 
 def payload(
@@ -178,7 +52,19 @@ def payload(
     snapshot: AccountSnapshot,
     *,
     funding: dict[str, Any] | None = None,
+    comparison: dict[str, Any] | None = None,
+    controls: PaperControls | None = None,
 ) -> dict[str, Any]:
+    if controls is not None and controls.broker.account != snapshot.account:
+        raise ValueError("Dashboard controls belong to another account")
+    if comparison is not None and snapshot.execution_issues:
+        # A saved comparison can predate a correction in the current snapshot.
+        comparison = {
+            **comparison,
+            "warnings": list(dict.fromkeys([*comparison["warnings"], UNRECONCILED_PAPER])),
+            "metrics": [{**row, "paper": None, "difference": None}
+                        for row in comparison["metrics"]],
+        }
     currencies = {
         v.currency
         for v in snapshot.values
@@ -198,7 +84,13 @@ def payload(
         unrealized=None,
         realized=None,
     )
-    from ..broker import mask_account_data, money, settled_schedule
+    from ..broker import (
+        PNL_FIELDS,
+        TERMINAL_ORDER_STATES,
+        mask_account_data,
+        money,
+        settled_schedule,
+    )
 
     tags = dict(
         NetLiquidation="value",
@@ -217,6 +109,8 @@ def payload(
         for e in events
         if e["kind"] == "pnl_validated"
     }
+    pending_since = None
+    fill_order = None
     for e in events:
         p, kind = e["payload"], e["kind"]
         if e["session"] != session:
@@ -226,7 +120,20 @@ def payload(
         if kind in {"disconnected", "closed"} or (kind == "error" and p.get("fatal")):
             gap = True
             continue
-        if kind == "value" and p["tag"] in tags and p["currency"] in {"", "BASE", currency}:
+        if kind == "intent" and "fill_pnl_reference" in p:
+            fill_order = f"{p['client_id']}:{p['order_id']}"
+            state.update(dict.fromkeys(PNL_FIELDS))
+        elif kind == "fill_pnl_held":
+            fill_order = p["order_key"]
+            state.update(dict.fromkeys(PNL_FIELDS))
+        elif kind == "fill_pnl_confirmed" and fill_order == p["order_key"]:
+            fill_order = None
+            key = (e["session"], p["request_id"])
+            sample = pending.get(key, {})
+            validated.add(key)
+            if sample.get("received_at") == p["sample_received_at"]:
+                state.update({k: sample.get(k) for k in PNL_FIELDS})
+        elif kind == "value" and p["tag"] in tags and p["currency"] in {"", "BASE", currency}:
             parsed = money(p["value"])
             state[tags[p["tag"]]] = str(parsed) if parsed is not None else None
         elif kind == "value" and p["tag"] == "SettledCashByDate" and p["currency"] == currency:
@@ -239,36 +146,95 @@ def payload(
             state["settled"] = str(settled) if settled is not None else None
         elif kind == "pnl":
             key = (e["session"], p.get("request_id"))
-            pending[key] = p
-            if key in guarded and key not in validated:
+            if (pending_since is None and snapshot.pnl.get("validated") is False
+                and not snapshot.pnl.get("fill_pending")
+                and key == (snapshot.session, snapshot.pnl.get("request_id"))):
+                pending_since = e["received_at"]
+            pending[key] = {**p, "received_at": e["received_at"]}
+            if fill_order is not None or (key in guarded and key not in validated):
                 continue
-            state.update({k: p.get(k) for k in ("daily", "unrealized", "realized")})
+            state.update({k: p.get(k) for k in PNL_FIELDS})
         elif kind == "pnl_validated":
+            if fill_order is not None:
+                continue
             key = (e["session"], p.get("request_id"))
             validated.add(key)
-            state.update(
-                {k: pending.get(key, {}).get(k) for k in ("daily", "unrealized", "realized")}
-            )
+            state.update({k: pending.get(key, {}).get(k) for k in PNL_FIELDS})
         else:
             continue
         points.append(dict(time=e["received_at"], session=session, gap=gap, **state))
         gap = False
+    risk = account_risk(events)
+    # Report each daily budget independently of the submission stop.
+    budget_blocks = []
+    for name, limit in risk["limits"].items():
+        if limit is not None:
+            reason = order_risk_reason({**risk, "stop": None, "limits": {name: limit}})
+            if reason:
+                budget_blocks.append(reason)
+    report_snapshot = snapshot.to_dict()
+    if fill_order is not None or snapshot.pnl.get("fill_pending"):
+        report_snapshot["pnl"].update(dict.fromkeys(PNL_FIELDS), validated=False, fill_pending=True)
     return mask_account_data(
         dict(
-            snapshot=snapshot.to_dict(),
+            snapshot=report_snapshot,
             currency=currency,
             points=points,
             latest=state,
+            pnl_pending_since=pending_since,
             funding=funding or {},
+            risk=risk,
+            budget_blocks=budget_blocks,
+            recorded_status=_recorded_status(events, snapshot),
+            working_orders=sum(o.get("status") not in TERMINAL_ORDER_STATES
+                               for o in snapshot.orders),
+            period=dict(
+                start=events[0]["received_at"] if events else None,
+                end=events[-1]["received_at"] if events else None,
+                generated_at=datetime.now(UTC).isoformat(),
+            ),
             runs=run_reports(events, snapshot),
+            comparison=comparison,
+            operator=controls.status() if controls is not None else None,
         ),
         snapshot.account,
     )
 
 
+def _browser_data(data: dict[str, Any]) -> dict[str, Any]:
+    """Keep custom settings and initial state local to the Python comparison API."""
+    rows = []
+    for run in data.get("runs", []):
+        row = run.copy()
+        strategy = row.pop("strategy", None)
+        if strategy:
+            row["strategy_name"] = strategy.get("name")
+            row["lookback"] = strategy.get("lookback")
+        elif row.get("execution", {}).get("kind") == "equity":
+            row["strategy_name"] = "Above SMA"
+        elif row.get("execution", {}).get("kind") == "option":
+            row["strategy_name"] = row["execution"].get("entry_when")
+        rows.append(row)
+    return {**data, "runs": rows}
+
+
+@cache
+def _dashboard_assets(mode: str) -> tuple[Template, str, str]:
+    assets = files("pyibquant.visualization")
+    layout = Template(assets.joinpath(f"dashboard-{mode}.html").read_text("utf-8"))
+    styles = assets.joinpath("dashboard.css").read_text("utf-8")
+    common = assets.joinpath("dashboard.js").read_text("utf-8")
+    script = assets.joinpath(f"dashboard-{mode}.js").read_text("utf-8")
+    return layout, styles, common + "\n" + script
+
+
 def render(data: dict[str, Any], *, live: bool = False) -> str:
-    encoded = json.dumps(data, allow_nan=False).replace("<", "\\u003c").replace("&", "\\u0026")
-    return DOCUMENT.replace("__DATA__", encoded).replace("__LIVE__", "true" if live else "false")
+    """Embed packaged assets for localhost serving and portable saved reports."""
+    encoded = json.dumps(_browser_data(data), allow_nan=False)
+    # A JSON script element still needs HTML-safe text, even with an inert MIME type.
+    encoded = encoded.replace("<", "\\u003c").replace("&", "\\u0026")
+    layout, styles, script = _dashboard_assets("live" if live else "report")
+    return layout.substitute(styles=styles, data=encoded, script=script)
 
 
 def write_report(
@@ -277,10 +243,11 @@ def write_report(
     path: str | Path,
     *,
     funding: dict[str, Any] | None = None,
+    comparison: dict[str, Any] | None = None,
 ) -> Path:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    data = payload(events, snapshot, funding=funding)
+    data = payload(events, snapshot, funding=funding, comparison=comparison)
     target.write_text(render(data), encoding="utf-8")
     with target.with_suffix(".csv").open("w", newline="") as stream:
         fields = ["time", "session", "gap", *data["latest"]]
@@ -361,7 +328,17 @@ def write_report(
     return target.resolve()
 
 
-def serve(broker: PaperBroker, port: int = 0) -> ThreadingHTTPServer:
+def serve(
+    broker: PaperBroker,
+    port: int = 0,
+    *,
+    controls: PaperControls | None = None,
+    comparison: dict[str, Any] | None = None,
+) -> ThreadingHTTPServer:
+    """Observe local paper runs. HTTP requests can never invoke operator controls."""
+    if controls is not None and controls.broker is not broker:
+        raise ValueError("Dashboard controls belong to another broker")
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             # Local data must not become readable through a rebinding Host name.
@@ -374,10 +351,15 @@ def serve(broker: PaperBroker, port: int = 0) -> ThreadingHTTPServer:
                 self.send_error(404)
                 return
             data = payload(
-                broker.journal.events(broker.account), broker.snapshot(), funding=broker.funding()
+                broker.journal.events(broker.account),
+                broker.snapshot(),
+                funding=broker.funding(),
+                controls=controls,
+                comparison=comparison,
             )
             body = (
-                json.dumps(data, allow_nan=False) if route == "/data" else render(data, live=True)
+                json.dumps(_browser_data(data), allow_nan=False)
+                if route == "/data" else render(data, live=True)
             ).encode()
             self.send_response(200)
             self.send_header(

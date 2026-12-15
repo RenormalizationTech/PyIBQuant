@@ -6,6 +6,8 @@
 This guide shows how to backtest the built-in strategies, read the results and
 write your own rules. All backtests run offline on saved data and never send
 orders. For exact argument rules, see the [research reference](RESEARCH.md).
+To run the same completed-bar target callback in simulation and equity paper
+trading, see [Programmable equity strategies](PROGRAMMABLE_PAPER.md).
 
 - [Which data can be backtested](#which-data-can-be-backtested)
 - [1. Run a first backtest offline](#1-run-a-first-backtest-offline)
