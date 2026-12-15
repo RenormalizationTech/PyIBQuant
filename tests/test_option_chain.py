@@ -6,6 +6,8 @@ from unittest.mock import Mock
 
 import pytest
 
+pytest.importorskip("ibapi", reason="Requires the official IBKR SDK")
+
 from pyibquant import Market, Option
 from pyibquant.data.providers.ibkr import IBKRProvider
 from pyibquant.errors import ConnectionError, DataError, RequestTimeout

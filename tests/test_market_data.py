@@ -4,6 +4,8 @@ from unittest.mock import Mock
 
 import pytest
 
+pytest.importorskip("ibapi", reason="Requires the official IBKR SDK")
+
 from pyibquant import Bar, BarSeries
 from pyibquant.data.providers.ibkr import IBKRProvider, normalize_bar
 from pyibquant.errors import ConnectionError, DataError, RequestTimeout

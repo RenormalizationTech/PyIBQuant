@@ -2,6 +2,9 @@ from datetime import UTC, date, datetime, timedelta
 from unittest.mock import Mock
 
 import pytest
+
+pytest.importorskip("ibapi", reason="Requires the official IBKR SDK")
+
 from test_history import provider as provider
 
 from pyibquant import Bar, BarSeries, HistoricalRangeError, Market

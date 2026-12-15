@@ -7,6 +7,8 @@ from unittest.mock import Mock
 
 import pytest
 
+pytest.importorskip("ibapi", reason="Requires the official IBKR SDK")
+
 from pyibquant import BrokerError, Option
 from pyibquant.trading.ibkr import BrokerAdapter
 

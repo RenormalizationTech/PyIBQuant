@@ -12,11 +12,14 @@ ruff check src examples tests
 mypy
 ```
 
-The offline CI workflow runs these checks on Python 3.11–3.14.
-Run checks appropriate to the change. The normal pytest suite does not connect to
-a broker or send orders. Optional provider dependencies may enable more tests.
-The official IBKR SDK is installed separately; the base package must remain
-importable without it.
+CI runs these checks independently on Python 3.11–3.14 with only the development
+dependencies installed. Use `python -m pytest -q -rs` to see which optional
+tests were skipped. The offline suite never connects to a broker or sends orders.
+
+For IBKR adapter changes, also run the suite with the
+[official TWS Python SDK](docs/QUICKSTART.md#4-connect-to-ibkr-for-a-small-historical-request)
+installed. Those tests use the SDK locally and require no TWS session.
+Keep the base package importable without the SDK.
 
 The `tests/live_*.py` and `tests/browser_*.py` programs are manually invoked
 integration harnesses. Read their source and `--help` before running; some live
