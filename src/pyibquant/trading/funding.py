@@ -92,7 +92,8 @@ def execution_day(fill: Mapping[str, Any]) -> date:
             stamp = datetime.strptime(" ".join(parts[:2]), "%Y%m%d %H:%M:%S")
             if len(parts) != 3:
                 raise ValueError("Broker execution timezone is missing")
-            zone = ZoneInfo(parts[2])
+            # Some zoneinfo installations omit IBKR's legacy US/Eastern alias.
+            zone = NY if parts[2] == "US/Eastern" else ZoneInfo(parts[2])
             stamp = stamp.replace(tzinfo=zone)
         else:
             stamp = datetime.fromisoformat(str(raw))
