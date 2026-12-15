@@ -9,7 +9,7 @@ from .quotes import Option
 class BarRequest:
     """Per-input selector/source for Market.datasets(), sharing range and sampling.
 
-    A string instrument selects a US equity/ETF (TRADES only). An explicit Option
+    A string instrument selects a US equity/ETF. Intraday equity or option history
     also supports MIDPOINT, BID and ASK. primary_exchange is equity-only. No
     option contract universe, multiplier or history availability is inferred.
     """
@@ -35,5 +35,3 @@ class BarRequest:
         if isinstance(self.instrument, Option):
             if self.primary_exchange:
                 raise ValueError('primary_exchange is unsupported for option history')
-        elif self.data_type != 'TRADES':
-            raise ValueError('Equity history currently supports data_type=TRADES only')

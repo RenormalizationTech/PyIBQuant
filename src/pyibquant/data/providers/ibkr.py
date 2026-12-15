@@ -121,6 +121,7 @@ def normalize_bar(raw: Any, interval: str, *, volume_available: bool = True) -> 
         timestamp = date(timestamp.year, timestamp.month, 1)
     elif interval == "1w":
         timestamp -= timedelta(days=timestamp.weekday())
+    count = getattr(raw, "barCount", None) if volume_available else None
     return Bar(
         timestamp,
         float(raw.open),
@@ -128,6 +129,7 @@ def normalize_bar(raw: Any, interval: str, *, volume_available: bool = True) -> 
         float(raw.low),
         float(raw.close),
         max(0.0, float(raw.volume)) if volume_available else None,
+        count if type(count) is int and count >= 0 else None,
     )
 
 
@@ -553,6 +555,8 @@ class IBKRProvider(EWrapper, EClient):
     ) -> BarSeries:
         selector = symbol
         symbol = self._history_symbol(selector, interval, data_type, primary_exchange)
+        if data_type != "TRADES" and (_end is None or live):
+            raise ValueError("Quote history requires an explicit end and live=False")
         if isinstance(selector, Option) and (_end is None or live):
             raise ValueError('Option history requires fixed bounds and live=False')
         duration = re.sub(r"\s+", "", duration.upper())
@@ -708,15 +712,12 @@ class IBKRProvider(EWrapper, EClient):
                     contract = (self._resolve_option(symbol) if isinstance(symbol, Option)
                                 else self._resolve(name, primary_exchange))
                     self._set_identity(result, contract, selector=symbol, data_type=data_type)
-                extra: dict[str, Any] = (
-                    {'data_type': data_type} if isinstance(symbol, Option) else {}
-                )
                 page = self.bars(
                     symbol, interval=interval, duration=range_duration(lower, cursor, interval),
                     regular_hours=regular_hours, primary_exchange=primary_exchange,
                     refresh=refresh, _end=cursor, _allow_empty=True,
                     _contract=contract,
-                    **extra,
+                    data_type=data_type,
                 )
             except (ConnectionError, DataError, OSError) as exc:
                 result.status = "Historical range incomplete"
@@ -769,8 +770,10 @@ class IBKRProvider(EWrapper, EClient):
             return selector.symbol
         if not isinstance(selector, str) or not selector.strip():
             raise ValueError('Provide a stock symbol or explicit Option selector')
-        if data_type != 'TRADES':
-            raise ValueError('Equity history currently supports data_type=TRADES only')
+        if data_type not in {'TRADES', 'MIDPOINT', 'BID', 'ASK'}:
+            raise ValueError('Unsupported equity data_type')
+        if data_type != 'TRADES' and interval in {'1d', '1w', '1y'}:
+            raise ValueError('Equity quote history requires intraday bars')
         return selector.strip().upper()
 
     def _set_identity(
@@ -807,7 +810,8 @@ class IBKRProvider(EWrapper, EClient):
         series.currency, series.exchange = str(contract.currency), str(contract.exchange)
         series.primary_exchange = str(contract.primaryExchange)
         series.asset_type, series.multiplier = "equity", 1.0
-        series.data_type, series.adjustment = "TRADES", "splits_only"
+        series.data_type = data_type
+        series.adjustment = "splits_only" if data_type == "TRADES" else "not_verified"
         series.session_timezone = "America/New_York"
 
     @staticmethod

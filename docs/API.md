@@ -70,18 +70,22 @@ market.bars(symbol, *, interval="1min", duration=None, start=None, end=None,
 | `symbol: str \| Option` | US equity/ETF ticker, or one explicit option selector. Resolution must be unambiguous. |
 | `interval: str` | Candle size: `30s`, `1min`, `5min`, `15min`, `30min`, `1h`, `2h`, `4h`, `1d`, `1w`, `1y`. Yearly equity candles aggregate monthly provider bars. |
 | `duration: str \| None` | Lookback such as `"1 D"`, `"1 W"`, `"1 M"`, `"1 Y"`. Omission means `"1 D"` in lookback mode. |
-| `start`, `end` | Both required for a fixed range. ISO strings, `date`, or aware `datetime`; start inclusive, end exclusive. Cannot combine with duration or live mode. |
+| `start`, `end` | For a paged range use both (ISO strings, `date` or aware `datetime`). Start inclusive and end exclusive. For a single intraday equity lookback use `duration` and an aware `datetime` end. Both modes require `live=False`. |
 | `live: bool` | Keep equity bars updated after initial history. May revise the current candle; keep `Market` open. |
 | `regular_hours: bool` | Restrict to regular sessions if true; request extended hours if false. |
 | `primary_exchange: str` | Equity contract disambiguation such as `"NASDAQ"`; empty lets resolution choose. Unsupported for options. |
 | `refresh: bool` | Bypass historical cache reads for this request. |
 | `include_sessions: bool` | Enrich equity metadata with provider session schedules; extra requests may be needed. Unsupported for options. |
-| `data_type: str` | Equities: `TRADES` only. Options: `TRADES`, `MIDPOINT`, `BID`, `ASK`; only TRADES supplies volume. |
+| `data_type: str` | Defaults to `TRADES`. Intraday history with a fixed end also supports `MIDPOINT`, `BID` and `ASK`. Quote bars have no volume or trade count. |
 
 Daily/weekly/yearly bounds must be dates. Intraday datetimes must include a
 timezone and use whole seconds. Intraday date-only bounds mean New York midnight.
 Rows export intraday times in UTC; calendar bars retain dates. Options require
 fixed intraday bounds and disallow live mode, duration and session enrichment.
+
+For an intraday equity lookback ending in the past, omit `start` and pass
+`duration` and `end`. This sends one provider request without session enrichment,
+live updates or older-page loading. Check the returned coverage before analysis.
 
 Fixed ranges are paged sequentially. `HistoricalRangeError` retains completed
 pages on failure. Returned rows can be empty; inspect `len(series)`, `error`,
@@ -100,7 +104,7 @@ with Market.ibkr() as market:  # IBKR data
 
 An offline selector for one entry in `datasets()`. `instrument` is a ticker or
 `Option`; `data_type` and `primary_exchange` mean the same as in `bars()`.
-Rejects non-TRADES equity requests and primary exchanges on option requests.
+Quote requests require intraday sampling. Option requests reject primary exchanges.
 
 ### `market.datasets(...) -> BarDatasetCollection`
 
@@ -148,7 +152,12 @@ use `series.plot()` instead. Quotes and chains are documented below.
 
 Import: `from pyibquant import Bar, BarSeries`.
 
-### `Bar(timestamp, open, high, low, close, volume)`
+### `Bar(timestamp, open, high, low, close, volume, trade_count=None)`
+
+`trade_count` is the nonnegative number of trades reported by the provider, when
+available. It is independent of volume. Older frozen files load with `None`.
+Use `dataset.snapshot()` or collection alignment to inspect counts. The standard
+BarSeries CSV export retains its OHLCV columns.
 
 Immutable candle. `timestamp` is a daily `date` or timezone-aware intraday
 `datetime`. `open/high/low/close` are finite prices in the instrument's price
@@ -278,8 +287,8 @@ but may not align.
 | `BarDatasetCollection.load(path)` | Verify and reload the collection and each dataset offline. | `inputs = BarDatasetCollection.load("charts/demo.collection.json")` |
 | `describe() -> dict` | Per-source descriptions and collection fingerprint. | `print(inputs.describe())` |
 | `fingerprint() -> str` | Digest of labelled inputs and their order/content/provenance. | `print(inputs.fingerprint())` |
-| `align(*, field="close", join) -> AlignedData` | `field`: open/high/low/close/volume. Required `join`: `inner` keeps shared starts, `outer` keeps all observed starts with `None` for absent values. | `aligned = inputs.align(field="close", join="outer")` |
-| `quality_report(expected=None, *, finalized_through=None, join=None, field="close") -> dict` | `expected` maps labels to expected starts; `finalized_through` maps labels to assertions. Optional join adds alignment losses/blocking reasons; field chooses OHLCV. Unknown assertion labels raise `ValueError`. | `print(inputs.quality_report(join="outer"))` |
+| `align(*, field="close", join) -> AlignedData` | `field`: open/high/low/close/volume/trade_count. Required `join`: `inner` keeps shared starts, `outer` keeps all observed starts with `None` for absent values. | `aligned = inputs.align(field="close", join="outer")` |
+| `quality_report(expected=None, *, finalized_through=None, join=None, field="close") -> dict` | `expected` maps labels to expected starts; `finalized_through` maps labels to assertions. Optional join adds alignment losses/blocking reasons; field selects OHLCV or trade count. Unknown assertion labels raise `ValueError`. | `print(inputs.quality_report(join="outer"))` |
 
 Alignment requires equal interval, timestamp kind, regular-hours setting and
 session timezone; known incomplete downloads are rejected. It never fills,

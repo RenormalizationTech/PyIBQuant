@@ -32,8 +32,13 @@ class Bar:
     low: float
     close: float
     volume: float | None
+    trade_count: int | None = None
 
     def __post_init__(self) -> None:
+        if self.trade_count is not None and (
+            type(self.trade_count) is not int or self.trade_count < 0
+        ):
+            raise ValueError("Trade count must be a nonnegative integer or None")
         if isinstance(self.timestamp, datetime) and self.timestamp.utcoffset() is None:
             raise ValueError("Intraday timestamps must be timezone-aware")
         if not all(
@@ -221,6 +226,7 @@ class BarSeries:
             )
             if self.option_metadata is not None:
                 result['option'] = deepcopy(self.option_metadata)
+            if self.option_metadata is not None or self.data_type in {'BID', 'ASK', 'MIDPOINT'}:
                 result['volume_available'] = self.data_type == 'TRADES'
             return result
 

@@ -114,6 +114,7 @@ def test_closed_market_fails_before_request():
     ({'a': 'A', 'bad': ''}, {}), ({'a': 'A', 'bad': object()}, {}),
     ({'a': 'A'}, {'interval': '2min'}), ({'a': 'A'}, {'regular_hours': 1}),
     ({'a': 'A'}, {'refresh': 'yes'}), ({'a': 'A'}, {'include_sessions': 1}),
+    ({'a': 'A', 'bad': BarRequest('B', 'MIDPOINT')}, {}),
     ({'a': 'A'}, {'start': '2025-01-03'}),
     ({'a': 'A', 'option': Option('A', date(2099, 11, 20), 100, 'C')}, {}),
     ({'a': 'A', 'option': Option('A', date(2099, 11, 20), 100, 'C')},
@@ -129,7 +130,7 @@ def test_invalid_requests_fail_before_any_provider_io(instruments, kwargs):
 
 
 @pytest.mark.parametrize('args,kwargs', [
-    (('',), {}), ((1,), {}), (('A',), {'data_type': 'MIDPOINT'}),
+    (('',), {}), ((1,), {}), (('A',), {'data_type': 'INVALID'}),
     (('A',), {'data_type': 'BID_ASK'}), (('A',), {'primary_exchange': None}),
     ((Option('A', date(2099, 11, 20), 100, 'C'),), {'primary_exchange': 'NASDAQ'}),
 ])
@@ -143,3 +144,26 @@ def test_keyboard_interrupt_is_not_converted_to_a_data_error():
     broker.bars_range.side_effect = KeyboardInterrupt
     with pytest.raises(KeyboardInterrupt):
         Market(broker).datasets({'a': 'A'}, start='2025-01-01', end='2025-01-02')
+
+
+@pytest.mark.parametrize("kind", ["BID", "ASK", "MIDPOINT"])
+def test_equity_quote_history_requires_bounded_intraday_input(kind):
+    provider = Mock()
+    market = Market(provider)
+    end = datetime(2025, 1, 2, tzinfo=UTC)
+    for kwargs in ({}, {"end": end, "duration": "1 M", "live": True},
+                   {"end": end, "duration": "1 M", "include_sessions": True},
+                   {"end": end.replace(tzinfo=None), "duration": "1 D"}):
+        with pytest.raises(ValueError):
+            market.bars("A", data_type=kind, **kwargs)
+    provider.bars.assert_not_called()
+    provider.bars.return_value = series("A", "30s")
+    result = market.bars("A", data_type=kind, interval="30s", end=end, duration="1 M")
+    assert provider.bars.call_args.kwargs["_end"] == end
+    assert provider.bars.call_args.kwargs["data_type"] == kind
+    assert result.metadata()["query"]["end"] == end.isoformat()
+    with pytest.raises(ValueError):
+        market.load_older(result)
+    provider.bars_range.return_value = series("A", "1min")
+    market.datasets({"quote": BarRequest("A", kind)}, interval="1min", start="2025-01-01", end=end)
+    assert provider.bars_range.call_args.kwargs["data_type"] == kind

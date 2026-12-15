@@ -61,6 +61,7 @@ class HistoricalCache:
                 ("low", pa.float64()),
                 ("close", pa.float64()),
                 ("volume", pa.float64()),
+                ("trade_count", pa.int64()),
             ]
         )
 
@@ -112,7 +113,11 @@ class HistoricalCache:
             if self._expired(metadata):
                 return None
             table = parquet.read()
-            if table.schema.remove_metadata() != self._schema or table.num_rows != metadata["rows"]:
+            schema = table.schema.remove_metadata()
+            if schema == self._schema.remove(self._schema.get_field_index("trade_count")):
+                # Re-fetch legacy pages rather than silently losing trade counts.
+                return None
+            if schema != self._schema or table.num_rows != metadata["rows"]:
                 raise CacheError("Historical cache schema/row count is invalid")
             date_only = metadata["timestamp_kind"] == "date"
             bars = tuple(
@@ -125,6 +130,7 @@ class HistoricalCache:
                     row["low"],
                     row["close"],
                     row["volume"],
+                    row.get("trade_count"),
                 )
                 for row in table.to_pylist()
             )
@@ -153,7 +159,8 @@ class HistoricalCache:
                 stamp = bar.timestamp
                 if isinstance(stamp, datetime):
                     stamp = stamp.astimezone(UTC)
-                rows.append({**bar.chart_data(), "time": stamp.isoformat()})
+                rows.append({**bar.chart_data(), "time": stamp.isoformat(),
+                             "trade_count": bar.trade_count})
             metadata = dict(
                 version=1,
                 query=dict(query),

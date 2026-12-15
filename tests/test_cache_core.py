@@ -223,3 +223,21 @@ def test_cli_cache_flags_are_explicit(tmp_path, monkeypatch, disabled):
     assert connect.call_args.kwargs["cache_dir"] == (None if disabled else Path(tmp_path))
     assert connect.call_args.kwargs["refresh_cache"] == (not disabled)
 
+
+
+def test_quote_cache_is_distinct_and_trade_count_is_preserved(cache, query):
+    bar = Bar(datetime(2025, 1, 1, tzinfo=UTC), 10, 10, 10, 10, 30, trade_count=7)
+    trades = dict(query, data_type="TRADES")
+    cache.put(trades, [bar])
+    assert cache.get(trades).bars == (bar,)
+    for kind in ("BID", "ASK", "MIDPOINT"):
+        assert cache.get(dict(query, data_type=kind)) is None
+
+
+def test_legacy_cache_without_counts_is_a_miss(cache, query):
+    import pyarrow.parquet as pq
+
+    cache.put(query, [Bar(date(2025, 1, 1), 10, 10, 10, 10, 30)])
+    path = cache._path(query)
+    pq.write_table(pq.read_table(path).drop(["trade_count"]), path)
+    assert cache.get(query) is None

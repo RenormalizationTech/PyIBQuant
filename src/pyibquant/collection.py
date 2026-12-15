@@ -97,8 +97,8 @@ class BarDatasetCollection(Mapping[str, BarDataset]):
             raise ValueError(f'Unknown dataset labels in assertions: {sorted(unknown, key=str)}')
         if join not in {None, 'inner', 'outer'}:
             raise ValueError('join must be inner or outer')
-        if field not in {'open', 'high', 'low', 'close', 'volume'}:
-            raise ValueError('field must be an OHLCV column')
+        if field not in {'open', 'high', 'low', 'close', 'volume', 'trade_count'}:
+            raise ValueError('field must be an OHLCV column or trade_count')
         metadata = {key: dataset.metadata() for key, dataset in self.items()}
         differences = {}
         for setting in ('interval', 'timestamp_kind', 'regular_hours', 'session_timezone',
@@ -170,7 +170,7 @@ class BarDatasetCollection(Mapping[str, BarDataset]):
             raise ValueError('Malformed collection document') from exc
 
     def align(self, *, field: str = 'close', join: Literal['inner', 'outer']) -> AlignedData:
-        """Select OHLCV values by exact bar-start timestamp; never fill or resample.
+        """Select OHLCV values or trade counts by exact bar-start timestamp; never fill or resample.
 
         inner keeps observed starts shared by all inputs; outer keeps their union.
         Neither proves bars are missing from an exchange calendar. Known partial
@@ -178,8 +178,8 @@ class BarDatasetCollection(Mapping[str, BarDataset]):
         Price sources, currencies, adjustments and contract multipliers remain
         per-input metadata, without conversion or an assertion of comparability.
         """
-        if field not in {'open', 'high', 'low', 'close', 'volume'}:
-            raise ValueError('field must be an OHLCV column')
+        if field not in {'open', 'high', 'low', 'close', 'volume', 'trade_count'}:
+            raise ValueError('field must be an OHLCV column or trade_count')
         if join not in {'inner', 'outer'}:
             raise ValueError('join must be inner or outer')
         metadata = {key: dataset.metadata() for key, dataset in self.items()}

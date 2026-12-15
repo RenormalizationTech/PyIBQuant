@@ -195,7 +195,9 @@ class BarDataset:
         return [dict(timestamp=(bar.timestamp.astimezone(UTC)
                                 if isinstance(bar.timestamp, datetime) else bar.timestamp),
                      open=bar.open, high=bar.high, low=bar.low, close=bar.close,
-                     volume=bar.volume) for bar in self._bars]
+                     volume=bar.volume,
+                     **({"trade_count": bar.trade_count} if bar.trade_count is not None else {}))
+                for bar in self._bars]
 
     def _payload(self) -> dict[str, Any]:
         return dict(metadata=self.metadata(), bars=[
@@ -250,7 +252,8 @@ class BarDataset:
                 Bar(_stamp(row["timestamp"], metadata["timestamp_kind"]),
                     _number(row['open']), _number(row['high']),
                     _number(row['low']), _number(row['close']),
-                    None if row['volume'] is None else _number(row['volume']))
+                    None if row['volume'] is None else _number(row['volume']),
+                    row.get('trade_count'))
                 for row in payload["bars"]
             )
             return cls._create(bars, metadata)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event, RLock, Thread
 from time import monotonic
@@ -133,8 +133,9 @@ class Market:
     ) -> BarSeries:
         """Request stock bars or bounded intraday history for an explicit Option.
 
-        Options require start/end, live=False and TRADES/MIDPOINT/BID/ASK. Only
-        TRADES supplies volume. Session enrichment is currently equity-only.
+        Use start/end for paged history or duration and an aware end for one
+        intraday equity window. Quote bars require bounded intraday history.
+        Options require start/end. Only TRADES supplies volume.
         """
         if not isinstance(include_sessions, bool):
             raise ValueError("include_sessions must be a boolean")
@@ -148,7 +149,24 @@ class Market:
             if data_type not in {'TRADES', 'MIDPOINT', 'BID', 'ASK'}:
                 raise ValueError('Option data_type must be TRADES, MIDPOINT, BID or ASK')
         elif data_type != 'TRADES':
-            raise ValueError('Equity history currently supports data_type=TRADES only')
+            BarRequest(symbol, data_type, primary_exchange)
+            if interval in {'1d', '1w', '1y'} or end is None or live:
+                raise ValueError('Equity quote history requires intraday bars and a fixed end')
+        if start is None and duration is not None and end is not None:
+            if (live or include_sessions or interval in {'1d', '1w', '1y'}
+                    or not isinstance(end, datetime) or end.utcoffset() is None
+                    or end.microsecond or end > datetime.now(UTC)):
+                raise ValueError('Anchored lookback needs a past, aware intraday end '
+                                 'without live updates or session enrichment')
+            with self._operation_lock:
+                provider = self._provider
+            series = provider.bars(
+                symbol, interval=interval, duration=duration, regular_hours=regular_hours,
+                primary_exchange=primary_exchange, data_type=data_type, refresh=refresh,
+                _end=end,
+            )
+            series.requested_end = end
+            return series
         bounds = None
         if start is not None or end is not None:
             if start is None or end is None:
@@ -169,7 +187,7 @@ class Market:
             else:
                 series = provider.bars_range(
                     symbol, interval=interval, bounds=bounds, regular_hours=regular_hours,
-                    primary_exchange=primary_exchange, refresh=refresh,
+                    primary_exchange=primary_exchange, refresh=refresh, data_type=data_type,
                 )
             series.include_sessions = include_sessions
             if include_sessions:
@@ -202,7 +220,7 @@ class Market:
     ) -> BarDatasetCollection:
         """Fetch named frozen inputs sequentially with common bounds and sampling.
 
-        Strings and Options use TRADES. Use BarRequest for per-input option price
+        Strings and Options use TRADES. Use BarRequest for per-input price
         sources or equity primary exchanges. Existing bars() paging/pacing/cache
         applies. No live subscription, file write, automatic retry or bulk discovery.
         Fail on the first error/empty/incomplete input; DatasetCollectionError names
@@ -231,6 +249,8 @@ class Market:
                 raise ValueError(f'{key}: {exc}') from exc
         # Validate cross-input mode conflicts before issuing any broker requests.
         for key, request in requests.items():
+            if request.data_type != 'TRADES' and interval not in intraday:
+                raise ValueError(f'{key}: quote history requires intraday bars')
             if isinstance(request.instrument, Option) and (interval not in intraday
                                                           or include_sessions):
                 raise ValueError(f'{key}: option history requires intraday bars without sessions')
@@ -374,7 +394,7 @@ class Market:
 
     def load_older(self, bars: BarSeries, *, refresh: bool = False) -> int:
         """Fetch one older page, retaining existing candles and any live subscription."""
-        if bars.requested_start is not None:
+        if bars.requested_start is not None or bars.requested_end is not None:
             raise ValueError("Fixed-range datasets cannot load older bars; request a new range")
         with self._operation_lock:
             previous = bars.snapshot()

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Request bounded intraday stock and ETF bid, ask and midpoint bars. Preserve
+  optional trade counts in frozen datasets, alignment and the historical cache.
+
 - Share completed-bar targets between equity simulation and paper runners.
   Restore versioned callback settings and state from run checkpoints.
 - Add selected long-option breakout and reversal rules, premium limits and

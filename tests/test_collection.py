@@ -276,3 +276,18 @@ def test_example_failed_fetch_does_not_replace_existing_collection(tmp_path, mon
         with pytest.raises((SystemExit, RuntimeError)):
             runpy.run_path('examples/research_collection.py', run_name='__main__')
     assert target.read_bytes() == original
+
+
+def test_optional_trade_counts_survive_save_and_alignment(tmp_path):
+    source = BarSeries("DEMO", "1d")
+    for i, count in enumerate([None, 0, 42], 1):
+        source.update(Bar(date(2025, 1, i), 10, 10, 10, 10, 20, trade_count=count))
+    dataset = BarDataset.from_series(source)
+    assert "trade_count" not in dataset.to_records()[0]
+    saved = BarDatasetCollection({"demo": dataset})
+    restored = BarDatasetCollection.load(saved.save(tmp_path / "inputs.json"))
+    assert restored.fingerprint() == saved.fingerprint()
+    aligned = restored.align(field="trade_count", join="outer")
+    assert aligned.columns["demo"] == (None, 0, 42)
+    with pytest.raises(ValueError):
+        Bar(date(2025, 1, 1), 10, 10, 10, 10, 20, trade_count=-1)

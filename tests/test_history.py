@@ -192,3 +192,20 @@ def test_extra_calendar_source_year_does_not_add_unrequested_candles(provider):
     series = provider.bars("AAPL", interval="1y", duration="1 Y", _end=date(2026, 10, 15))
     assert [bar.timestamp for bar in series.snapshot()] == [date(2025, 1, 1), date(2026, 1, 1)]
     assert [bar.volume for bar in series.snapshot()] == [30, 30]
+
+
+@pytest.mark.parametrize("kind", ["TRADES", "BID", "ASK", "MIDPOINT"])
+def test_stock_price_source_and_activity_survive_paging(provider, kind):
+    from pyibquant import Market
+
+    row = raw("1792071000")
+    row.barCount = 12
+    history(provider, [row])
+    series = Market(provider).bars("AAPL", interval="1min", data_type=kind,
+                                   start="2026-10-15T13:00:00Z", end="2026-10-15T15:00:00Z")
+    assert provider.reqHistoricalData.call_args.args[5] == series.data_type == kind
+    bar, = series.snapshot()
+    assert (bar.volume, bar.trade_count) == ((50, 12) if kind == "TRADES" else (None, None))
+    if kind != "TRADES":
+        assert series.metadata()["volume_available"] is False
+        assert series.adjustment == "not_verified"
