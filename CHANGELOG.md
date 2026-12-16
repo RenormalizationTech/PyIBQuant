@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Import and export CSV files for individual bar datasets and named collections.
+  Optional JSON metadata files preserve provenance and let you verify that the
+  CSV and its metadata still match.
 - Request bounded intraday stock and ETF bid, ask and midpoint bars. Preserve
   optional trade counts in frozen datasets, alignment and the historical cache.
 - Add a Berkshire research example covering liquidity, lead-lag correlations,

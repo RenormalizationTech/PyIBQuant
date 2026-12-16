@@ -25,6 +25,11 @@ third-party dependencies. Install extras only for the features you want:
 | `python -m pip install -e '.[cache]'` | Parquet historical query cache (PyArrow) |
 | `python -m pip install -e '.[yahoo]'` | Optional daily Yahoo chart preview |
 
+For research and backtesting, we recommend saving data to local JSON files
+with `BarDataset` or `BarDatasetCollection`. Use `load()` to reopen the same
+inputs offline. The base package supports both steps. The optional
+[historical cache](API.md#historical-cache) is off by default.
+
 The IBKR SDK is installed separately in step 4.
 
 ## 2. Run a complete offline example
@@ -58,6 +63,12 @@ dataset.save("charts/demo.bars.json")
 loaded = BarDataset.load("charts/demo.bars.json")
 assert loaded.fingerprint() == dataset.fingerprint()
 
+bare = BarDataset.from_csv("charts/demo.csv", symbol="DEMO", interval="1d")
+assert bare.snapshot() == dataset.snapshot()
+csv_path = dataset.to_csv("charts/demo.dataset.csv", metadata_path="charts/demo.dataset.csv.json")
+restored = BarDataset.from_csv(csv_path, metadata_path="charts/demo.dataset.csv.json")
+assert restored.fingerprint() == dataset.fingerprint()
+
 closes = [bar.close for bar in loaded.snapshot()]
 print("SMA:", sma(closes, window=2))                # (None, 102.0, 102.5)
 print("Targets:", above_sma(closes, window=2))      # (False, True, False)
@@ -68,12 +79,21 @@ print(inputs.align(join="outer").to_records()[0])  # timestamp and demo=101
 print(loaded.quality_report()["warnings"])
 ```
 
+For a CSV-only walkthrough, run `python examples/csv_roundtrip.py` from the
+repository root. It imports two synthetic CSV files, exports them with matching
+metadata, and verifies that changing a price causes a checksum failure.
+The example uses a temporary directory and runs offline.
+
 Open `charts/demo.html` in a browser. It embeds the package's Canvas renderer
 and candle data, so this saved chart can be viewed offline.
 The quality warnings are expected: invented candles have no verified download,
 exchange calendar or finality assertion. Saving a dataset does not certify it.
 This minimal fixture demonstrates containers; the strict backtest APIs require
 additional acquisition metadata and intentionally reject it.
+
+Use a [CSV sidecar](API.md#csv-formats-and-provenance) to preserve the
+dataset's original acquisition metadata when exchanging CSV files. A
+bare CSV is suitable for inspecting rows and calculating indicators.
 
 For the same workflow as a ready-to-run script:
 

@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from pandas import DataFrame
 
 _EXPORT_COLUMNS = ("timestamp", "open", "high", "low", "close", "volume")
+_DATE_INTERVALS = frozenset({"1d", "1w", "1y"})
 
 
 def _iso_timestamp(stamp: date | datetime) -> str:
@@ -188,7 +189,7 @@ class BarSeries:
         """Copy JSON-compatible identity/query metadata; coverage is not a gap audit."""
         with self._lock:
             bars = self.snapshot()
-            date_only = self.interval in {"1d", "1w", "1y"}
+            date_only = self.interval in _DATE_INTERVALS
             fixed = self.requested_start is not None
             result = dict(
                 schema_version=1, provider=self.provider, symbol=self.symbol,

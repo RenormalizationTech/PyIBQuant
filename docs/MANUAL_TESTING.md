@@ -32,7 +32,7 @@ python examples/quickstart_offline.py
 Expected terminal checks:
 
 ```text
-Rows: 5; dataset/collection round trips and toy-calendar audit passed
+Rows: 5; JSON and CSV round trips and toy-calendar audit passed
 SMA: (None, 102.0, 102.5, 101.0, 101.0)
 Targets: (False, True, False, False, True)
 ...
@@ -40,7 +40,8 @@ Equity backtest: 2 fills; final equity 997.0 (zero costs)
 General simulator: 1 fill; 1 share retained; final equity 1000.0
 ```
 
-Under `charts/quickstart/`, inspect `demo.csv`, `demo.html`, `demo.bars.json`,
+Under `charts/quickstart/`, inspect `demo.csv`, `demo.dataset.csv`,
+`demo.dataset.csv.json`, `demo.html`, `demo.bars.json`,
 `demo.collection.json`, `backtest.json`, and `simulation.json`. Open the HTML in a
 browser. Re-run with `--output-dir /tmp/pyibquant-demo` to use a separate destination.
 The toy fixture has five invented prices and explicitly synthetic provenance;

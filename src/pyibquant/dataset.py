@@ -5,14 +5,20 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Iterable
+import re
+import shutil
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
-from .bars import Bar, BarSeries, _iso_timestamp
+from ._bar_csv import read_bars, write_bars
+from .bars import _DATE_INTERVALS, Bar, BarSeries, _iso_timestamp
+
+_INTRADAY_INTERVAL = re.compile(r"[1-9][0-9]*(?:s|min|h)")
 
 
 def _stamp(value: str, kind: str) -> date | datetime:
@@ -33,6 +39,61 @@ def _number(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError('Dataset OHLCV values must be JSON numbers (or null volume)')
     return value
+
+
+def _temporary_file(target: Path) -> Path:
+    with NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.",
+                            suffix=".tmp", delete=False) as stream:
+        return Path(stream.name)
+
+
+@contextmanager
+def _staged_file(target: Path) -> Iterator[Path]:
+    if target.is_dir():
+        raise IsADirectoryError(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = _temporary_file(target)
+    try:
+        yield temporary
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _publish_csv_files(files: Sequence[tuple[Path, Path]]) -> None:
+    if len(files) == 1:
+        staged, target = files[0]
+        os.replace(staged, target)
+        return
+
+    backups: dict[Path, Path] = {}
+    published: list[Path] = []
+    try:
+        for _, target in files:
+            if target.exists():
+                backup = backups[target] = _temporary_file(target)
+                shutil.copy2(target, backup)
+        for staged, target in files:
+            os.replace(staged, target)
+            published.append(target)
+    except Exception as exc:
+        rollback_errors: list[Exception] = []
+        for target in reversed(published):
+            original = backups.pop(target, None)
+            try:
+                if original is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    os.replace(original, target)
+            except Exception as error:
+                if original is not None:
+                    error.add_note(f"Original file retained at {original}")
+                rollback_errors.append(error)
+        if rollback_errors:
+            raise ExceptionGroup("CSV publication and rollback failed", [exc, *rollback_errors])
+        raise
+    finally:
+        for backup in backups.values():
+            backup.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -77,7 +138,7 @@ class BarDataset:
             raise ValueError("Dataset requires an interval and timestamp kind")
         if not isinstance(metadata.get("symbol"), str) or not metadata["symbol"]:
             raise ValueError("Dataset requires a symbol")
-        if (interval in {"1d", "1w", "1y"}) != (kind == "date"):
+        if (interval in _DATE_INTERVALS) != (kind == "date"):
             raise ValueError("Dataset interval and timestamp kind disagree")
         previous = None
         for bar in bars:
@@ -207,6 +268,86 @@ class BarDataset:
     def fingerprint(self) -> str:
         """Content digest of frozen bars and provenance, matching the saved file."""
         return hashlib.sha256(_encoded(self._payload()).encode()).hexdigest()
+
+    def to_csv(
+        self, path: str | Path, *, metadata_path: str | Path | None = None,
+    ) -> Path:
+        """Export bars, optionally with an explicit provenance and checksum sidecar."""
+        target = Path(path).expanduser().resolve()
+        sidecar = Path(metadata_path).expanduser().resolve() if metadata_path is not None else None
+        if sidecar == target or (
+            sidecar is not None and (sidecar in target.parents or target in sidecar.parents)
+        ):
+            raise ValueError("CSV and metadata paths must be separate files")
+        with ExitStack() as stack:
+            _publish_csv_files(self._stage_csv(stack, target, sidecar))
+        return target
+
+    def _stage_csv(
+        self, stack: ExitStack, target: Path, sidecar: Path | None,
+    ) -> list[tuple[Path, Path]]:
+        csv_file = stack.enter_context(_staged_file(target))
+        with csv_file.open("w", encoding="utf-8", newline="") as stream:
+            write_bars(stream, self._bars)
+        files = [(csv_file, target)]
+        if sidecar is not None:
+            with csv_file.open("rb") as stream:
+                csv_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            document = dict(format="pyibquant.bars.csv", version=1, csv_sha256=csv_digest,
+                            dataset_sha256=self.fingerprint(), metadata=self.metadata())
+            metadata_file = stack.enter_context(_staged_file(sidecar))
+            metadata_file.write_text(_encoded(document) + "\n", encoding="utf-8")
+            files.append((metadata_file, sidecar))
+        return files
+
+    @classmethod
+    def from_csv(
+        cls, path: str | Path, *, symbol: str | None = None, interval: str | None = None,
+        metadata_path: str | Path | None = None,
+    ) -> BarDataset:
+        """Load bars offline, requiring symbol and interval when no sidecar is supplied."""
+        if metadata_path is None:
+            if not isinstance(symbol, str) or not symbol.strip():
+                raise ValueError("Bare CSV import requires a nonblank symbol")
+            if not isinstance(interval, str) or (
+                interval not in _DATE_INTERVALS and not _INTRADAY_INTERVAL.fullmatch(interval)
+            ):
+                raise ValueError("Bare CSV import requires an interval: 1d, 1w, 1y, "
+                                 "or a positive integer followed by s, min or h")
+            kind = "date" if interval in _DATE_INTERVALS else "datetime"
+            content = Path(path).expanduser().read_bytes()
+            bars = read_bars(content, kind)
+            return cls._create(bars, dict(
+                schema_version=1, symbol=symbol, interval=interval, provider=None,
+                source=dict(kind="csv", sha256=hashlib.sha256(content).hexdigest()),
+                timestamp_kind=kind, timestamp_timezone=None if kind == "date" else "UTC",
+                query=dict(mode="unknown"), download=dict(complete=None),
+                coverage=dict(
+                    rows=len(bars), first=_iso_timestamp(bars[0].timestamp) if bars else None,
+                    last=_iso_timestamp(bars[-1].timestamp) if bars else None,
+                    gaps="not_verified", bar_finality="not_verified",
+                ),
+            ))
+
+        content = Path(path).expanduser().read_bytes()
+        document = json.loads(Path(metadata_path).expanduser().read_text(encoding="utf-8"))
+        try:
+            if (document["format"] != "pyibquant.bars.csv"
+                    or type(document["version"]) is not int or document["version"] != 1):
+                raise ValueError("Unsupported CSV metadata format/version")
+            if hashlib.sha256(content).hexdigest() != document["csv_sha256"]:
+                raise ValueError("CSV SHA-256 check failed for the supplied metadata sidecar")
+            metadata = document["metadata"]
+            if symbol is not None and symbol != metadata["symbol"]:
+                raise ValueError("Requested symbol does not match the CSV metadata")
+            if interval is not None and interval != metadata["interval"]:
+                raise ValueError("Requested interval does not match the CSV metadata")
+            result = cls._create(read_bars(content, metadata["timestamp_kind"]), metadata)
+            if result.fingerprint() != document["dataset_sha256"]:
+                raise ValueError("Dataset SHA-256 check failed for the supplied CSV metadata")
+            return result
+        except (KeyError, TypeError, AttributeError, OverflowError) as exc:
+            raise ValueError("Malformed CSV metadata sidecar") from exc
 
     def save(self, path: str | Path) -> Path:
         """Atomically replace one file with all rows, provenance and integrity digest."""

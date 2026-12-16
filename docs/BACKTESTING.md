@@ -26,6 +26,8 @@ trading, see [Programmable equity strategies](PROGRAMMABLE_PAPER.md).
 |---|---|---|
 | Synthetic demo from `examples/quickstart_offline.py` | Yes | Five invented daily bars; good for learning the tools, meaningless as results |
 | IBKR historical bars saved as a `BarDataset` | Yes | Requires the official SDK and logged-in TWS/Gateway once, to download |
+| CSV with its verified `BarDataset` metadata sidecar | Conditional | The original acquisition metadata and bars must meet the chosen backtest's requirements |
+| Bare CSV import | No | Symbol and interval identify the rows. Acquisition details and download completeness remain unknown. |
 | Yahoo Finance bars | No | Currently rejected (dividend-adjusted, completeness unknown); see the [Yahoo guide](YAHOO.md#what-yahoo-supports-in-this-package) |
 
 You can calculate moving averages on Yahoo closes, but a real-data backtest

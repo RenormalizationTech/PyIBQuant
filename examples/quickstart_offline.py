@@ -50,6 +50,9 @@ def main() -> None:
     dataset.save(output / "demo.bars.json")
     loaded = BarDataset.load(output / "demo.bars.json")
     assert loaded.fingerprint() == dataset.fingerprint()
+    bare = BarDataset.from_csv(output / "demo.csv", symbol="DEMO", interval="1d")
+    assert bare.snapshot() == dataset.snapshot()
+    assert bare.metadata()["provider"] is None
     expected = tuple(date(2026, 1, day) for day in range(5, 10))
     audit = loaded.audit(expected, finalized_through=expected[-1])
     assert audit.matches_calendar and not audit.unconfirmed
@@ -59,14 +62,19 @@ def main() -> None:
     restored = BarDatasetCollection.load(output / "demo.collection.json")
     assert restored.fingerprint() == inputs.fingerprint()
     assert len(restored.align(join="outer").to_records()) == 5
-    print("Rows: 5; dataset/collection round trips and toy-calendar audit passed")
+    metadata_paths = {"demo": output / "demo.dataset.csv.json"}
+    csv_paths = inputs.to_csv({"demo": output / "demo.dataset.csv"},
+                              metadata_paths=metadata_paths)
+    csv_inputs = BarDatasetCollection.from_csv(csv_paths, metadata_paths=metadata_paths)
+    assert csv_inputs.fingerprint() == inputs.fingerprint()
+    print("Rows: 5; JSON and CSV round trips and toy-calendar audit passed")
 
     closes = [bar.close for bar in loaded.snapshot()]
     signals = above_sma(closes, window=2)
     print("SMA:", sma(closes, window=2))
     print("Targets:", signals)
     print("Returns:", simple_returns(closes))
-    result = backtest_equity(loaded, signals, finalized_through=expected[-1],
+    result = backtest_equity(csv_inputs["demo"], signals, finalized_through=expected[-1],
                              initial_cash=1000, shares=1, expected_dates=expected)
     result.save(output / "backtest.json")
     # True at Jan 6 close buys Jan 7 open (104); False at Jan 7 close

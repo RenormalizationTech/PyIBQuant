@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -13,7 +14,7 @@ from tempfile import NamedTemporaryFile
 from types import MappingProxyType
 from typing import Any, Literal
 
-from .dataset import BarDataset, _encoded
+from .dataset import BarDataset, _encoded, _publish_csv_files
 
 
 @dataclass(frozen=True)
@@ -128,6 +129,57 @@ class BarDatasetCollection(Mapping[str, BarDataset]):
 
     def fingerprint(self) -> str:
         return hashlib.sha256(_encoded(self._payload()).encode()).hexdigest()
+
+    def to_csv(
+        self, paths: Mapping[str, str | Path], *,
+        metadata_paths: Mapping[str, str | Path] | None = None,
+    ) -> dict[str, Path]:
+        """Export each dataset to its explicitly labelled CSV and optional metadata path."""
+        sidecars = dict(metadata_paths or {})
+        if paths.keys() != self.keys() or sidecars.keys() - self.keys():
+            raise ValueError("CSV paths must cover exactly the collection labels; "
+                             "metadata paths may cover a subset")
+        targets = {key: Path(path).expanduser().resolve() for key, path in paths.items()}
+        metadata_targets = {key: Path(path).expanduser().resolve()
+                            for key, path in sidecars.items()}
+        outputs = [*targets.values(), *metadata_targets.values()]
+        distinct = set(outputs)
+        if len(distinct) != len(outputs) or any(
+            distinct.intersection(path.parents) for path in outputs
+        ):
+            raise ValueError("Collection CSV and metadata paths must be separate files")
+        with ExitStack() as stack:
+            files = []
+            for key, dataset in self.items():
+                files.extend(dataset._stage_csv(stack, targets[key], metadata_targets.get(key)))
+            _publish_csv_files(files)
+        return {key: targets[key] for key in self}
+
+    @classmethod
+    def from_csv(
+        cls, paths: Mapping[str, str | Path], *,
+        metadata_paths: Mapping[str, str | Path] | None = None,
+        identities: Mapping[str, tuple[str, str]] | None = None,
+    ) -> BarDatasetCollection:
+        """Import explicit CSV paths in mapping order, with (symbol, interval) for bare files."""
+        sidecars = dict(metadata_paths or {})
+        supplied = dict(identities or {})
+        unknown = (sidecars.keys() | supplied.keys()) - paths.keys()
+        if unknown:
+            raise ValueError(f"CSV metadata and identities have unknown labels: "
+                             f"{sorted(unknown, key=str)}")
+        if paths.keys() - (sidecars.keys() | supplied.keys()):
+            raise ValueError("Each bare CSV requires a (symbol, interval) identity")
+        datasets = {}
+        for key, path in paths.items():
+            symbol, interval = supplied[key] if key in supplied else (None, None)
+            try:
+                datasets[key] = BarDataset.from_csv(
+                    path, metadata_path=sidecars.get(key), symbol=symbol, interval=interval,
+                )
+            except ValueError as exc:
+                raise ValueError(f"{key}: {exc}") from exc
+        return cls(datasets)
 
     def save(self, path: str | Path) -> Path:
         """Atomically save every original dataset; alignment never discards stored rows."""

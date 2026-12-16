@@ -54,6 +54,11 @@ common order budgets and stops. Recovery reconnects into a paused state.
 
 ## Open work
 
+Further development of the optional PyArrow/Parquet cache is deferred.
+Keep local JSON save and load as the standard research workflow for the
+modest datasets we expect. Revisit caching if repeated historical requests
+or retries of interrupted downloads become a frequent bottleneck.
+
 - Design a general provider contract before broadening Yahoo preview scope.
 - Extend evidence for natural partial fills and later-date cash release.
 - Expand execution-correction normalization and completed-order coverage.

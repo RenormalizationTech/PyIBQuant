@@ -197,7 +197,7 @@ The examples in this table continue the synthetic block above.
 | `merge_sessions(sessions) -> None` | Merge iterable of schedule dictionaries identified by `start`, `end`, `regular`. Normally populated by the provider. | `series.merge_sessions([])` |
 | `snapshot() -> tuple[Bar, ...]` | Ordered immutable row snapshot; no arguments. Use this for consistent iteration. | `closes = [b.close for b in series.snapshot()]` |
 | `to_records() -> list[dict]` | Independent OHLCV rows; native date/UTC datetime timestamps. | `print(series.to_records()[0])` |
-| `to_csv(path) -> Path` | Atomically write OHLCV CSV, creating parent directories. ISO timestamps; missing volume exports blank. | `series.to_csv("charts/demo.csv")` |
+| `to_csv(path) -> Path` | Atomically write the six columns `timestamp,open,high,low,close,volume`, creating parent directories. ISO timestamps and blank missing volume. | `series.to_csv("charts/demo.csv")` |
 | `to_dataframe() -> DataFrame` | Independent pandas OHLCV frame indexed by timestamp; requires `pandas` extra. | `frame = series.to_dataframe()` |
 | `metadata() -> dict` | Copy provenance, query, coverage, download progress, schedules and warnings. | `print(series.metadata()["coverage"])` |
 | `payload() -> dict` | Chart-oriented state and serialized candles; use dataset save for reusable research inputs. | `print(series.payload()["bars"])` |
@@ -223,6 +223,8 @@ Import: `from pyibquant import BarDataset, CoverageAudit`.
 | `BarDataset.from_series(series) -> BarDataset` | Copy one consistent snapshot of rows and provenance. Future series updates cannot change it. | `dataset = BarDataset.from_series(series)` |
 | `BarDataset.load(path) -> BarDataset` | Read local JSON and validate format, SHA-256 and consistency. No SDK/connection required. | `loaded = BarDataset.load("charts/demo.bars.json")` |
 | `save(path) -> Path` | Atomically replace file with rows, metadata and integrity digest; creates parents. | `dataset.save("charts/demo.bars.json")` |
+| `to_csv(path, *, metadata_path=None) -> Path` | Write CSV and an optional provenance sidecar. Returns the resolved CSV path and creates parent directories. | `dataset.to_csv("charts/demo.csv", metadata_path="charts/demo.csv.json")` |
+| `BarDataset.from_csv(path, *, symbol=None, interval=None, metadata_path=None) -> BarDataset` | Load from CSV offline. Supply a symbol and interval for a bare file, or supply its sidecar explicitly. | `dataset = BarDataset.from_csv("charts/demo.csv", symbol="DEMO", interval="1d")` |
 | `snapshot() -> tuple[Bar, ...]` | Frozen ordered rows. | `print(dataset.snapshot()[0].close)` |
 | `to_records() -> list[dict]` | Fresh OHLCV dictionaries with native date/UTC datetime stamps. | `print(dataset.to_records())` |
 | `metadata() -> dict` | Independent copy of original provenance. | `print(dataset.metadata()["query"])` |
@@ -230,8 +232,49 @@ Import: `from pyibquant import BarDataset, CoverageAudit`.
 | `fingerprint() -> str` | SHA-256 of rows **and provenance**; detects accidental changes, not authenticity. | `print(dataset.fingerprint())` |
 | `len(dataset) -> int` | Number of frozen bars. | `print(len(dataset))` |
 
-`BarDataset` has no `plot()`, `to_csv()` or `to_dataframe()` method. Use series
-exports before freezing, or work with `dataset.to_records()` yourself.
+Use `BarSeries` for chart and DataFrame exports.
+
+### CSV formats and provenance
+
+CSV uses UTF-8 and requires `timestamp,open,high,low,close,volume`. A dataset
+export adds `trade_count` when any bar has a count. Imports accept either
+header, in any column order. Blank volume and trade counts mean unavailable.
+The four prices and any supplied volume must be finite numbers. A supplied
+trade count must be a nonnegative integer.
+
+Use `YYYY-MM-DD` for calendar bars and an ISO datetime with a UTC offset
+or `Z` for intraday bars. Intraday imports and exports use UTC internally.
+Timestamps in each file must be unique and strictly increasing, including after
+UTC normalization. A header-only file represents an empty dataset.
+
+A bare import takes a nonblank symbol and an interval such as `1d`, `1w`,
+`1y`, `30s`, `5min` or `1h`. The intraday syntax is a positive integer
+followed by `s`, `min` or `h`, with no surrounding whitespace. Metadata
+records the original bytes' SHA-256 in `metadata()["source"]` with
+`kind="csv"`. Provider, session settings and download completeness are unknown.
+Strict backtests require their usual acquisition metadata and reject bare CSV
+imports.
+
+A sidecar preserves the original dataset metadata. Import verifies both
+the exact CSV bytes and the reconstructed dataset's SHA-256, so integer and
+float values keep their original representation and the fingerprint stays
+the same. If supplied with a sidecar, `symbol` and `interval` must match it.
+Keep the two files together and pass the sidecar path explicitly. Export the
+pair again if the CSV changes. Checksums detect accidental changes and
+provide no authentication.
+
+```python
+path = dataset.to_csv("charts/demo.csv", metadata_path="charts/demo.csv.json")
+restored = BarDataset.from_csv(path, metadata_path="charts/demo.csv.json")
+assert restored.fingerprint() == dataset.fingerprint()
+```
+
+Each destination file is replaced atomically. Paired and collection exports
+stage all files before publication and roll back replacements on ordinary
+errors. A process crash or power loss can interrupt publication or rollback.
+Readers can see an intermediate set of files during publication. Use the
+single-file JSON save for a collection or dataset that must publish in one
+replacement. Avoid simultaneous exports to the same paths.
 
 ### `dataset.audit(expected, *, finalized_through=None) -> CoverageAudit`
 
@@ -287,6 +330,8 @@ but may not align.
 |---|---|---|
 | `save(path) -> Path` | Atomically save all original inputs and integrity digests. | `inputs.save("charts/demo.collection.json")` |
 | `BarDatasetCollection.load(path)` | Verify and reload the collection and each dataset offline. | `inputs = BarDatasetCollection.load("charts/demo.collection.json")` |
+| `to_csv(paths, *, metadata_paths=None) -> dict[str, Path]` | Export each input to its explicit CSV path. `paths` must cover every label. Sidecar paths may cover a subset. | `paths = inputs.to_csv({"demo": "charts/demo.csv"})` |
+| `BarDatasetCollection.from_csv(paths, *, metadata_paths=None, identities=None)` | Load inputs in the order of the label-to-path mapping. Supply sidecar paths or a `(symbol, interval)` pair for each label. | `inputs = BarDatasetCollection.from_csv(paths, identities={"demo": ("DEMO", "1d")})` |
 | `describe() -> dict` | Per-source descriptions and collection fingerprint. | `print(inputs.describe())` |
 | `fingerprint() -> str` | Digest of labelled inputs and their order/content/provenance. | `print(inputs.fingerprint())` |
 | `align(*, field="close", join) -> AlignedData` | `field`: open/high/low/close/volume/trade_count. Required `join`: `inner` keeps shared starts, `outer` keeps all observed starts with `None` for absent values. | `aligned = inputs.align(field="close", join="outer")` |
@@ -296,7 +341,11 @@ Alignment requires equal interval, timestamp kind, regular-hours setting and
 session timezone; known incomplete downloads are rejected. It never fills,
 resamples, converts currencies or harmonizes adjustment/price sources. It compares
 observed timestamps; a date absent from every source needs an external calendar
-to be detected. Quality reporting remains available for incompatible inputs.
+to be detected. Unknown session settings can align with the same unknown
+settings. An input with unknown regular hours or session timezone fails to align
+with an input that has a value for that setting. Matching unknowns provide no
+evidence of a shared session calendar. Quality reporting remains available
+for incompatible inputs.
 
 `AlignedData.timestamps` is the ordered tuple of starts; `.columns` maps labels
 to equal-length value tuples. Normally obtain it from `.align()`. Its methods:
@@ -440,14 +489,20 @@ For example, on any acquired quote: `print(quote.spread, quote.crossed)` and
 
 ## Historical cache
 
+IBKR historical caching is off by default. When enabled, PyArrow writes
+Parquet files so repeated requests can reuse matching pages. Even a cache
+hit requires a broker connection to resolve the contract. For offline research,
+save a local JSON file with `BarDataset.save()` or `BarDatasetCollection.save()`
+and reopen it with the corresponding `load()` method.
+
 Import: `from pyibquant import HistoricalCache`.
 
 `HistoricalCache(directory=None, *, max_age=86400)` requires the `cache` extra.
 `directory` is a string/Path; omission uses `default_cache_dir()` from
 `pyibquant.data.cache`. `max_age` is positive finite seconds. Directory creation
-is deferred until writing. This is an exact-query Parquet cache, not a substitute
-for a frozen experiment dataset. Now-ending history expires after at most five
-minutes; fixed-end history uses `max_age`. Live subscriptions bypass it.
+is deferred until writing. Only exact queries match. History ending now expires
+after at most five minutes. Fixed-end history uses `max_age`. Live subscriptions
+bypass the cache.
 
 | API | Meaning | Example |
 |---|---|---|
@@ -493,9 +548,6 @@ print("Removed:", cache.clear())  # Removes this exercise's cache entries.
 request; `end` being absent/empty applies the short now-ending TTL. `bars` must
 be ordered, unique and use one timestamp kind; an empty sequence is not cached.
 Do not write synthetic entries into a real provider cache.
-
-Cache hits still require a Market connection/contract resolution. For a completely
-offline workflow use `BarDataset.load()`.
 
 ## Exceptions
 
