@@ -98,8 +98,11 @@ class PaperProfile:
             return None
         if not isinstance(self.strategy, dict) or "name" not in self.strategy:
             raise ValueError("strategy must be a JSON object naming a built-in strategy")
+        settings = self.strategy.copy()
+        name = settings.pop("name")
+        settings.setdefault("window", self.window)
         try:
-            return builtin_strategy(**({"window": self.window} | self.strategy))
+            return builtin_strategy(name, **settings)
         except TypeError as exc:
             raise ValueError(f"Invalid built-in strategy settings: {exc}") from exc
 
