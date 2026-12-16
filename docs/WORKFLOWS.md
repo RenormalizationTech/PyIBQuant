@@ -75,6 +75,15 @@ USD commissions for both orders, both post-fill P&L confirmations, a clear
 reconciliation, and flat holdings. The harness makes one attempt per leg. It
 leaves order failures and missed exits for explicit operator review.
 
+When a flat account stops sending P&L updates, the runner rechecks the
+decision's same-session risk confirmation against the refreshed account
+before submitting. A change to cash, holdings, orders, executions or fees
+invalidates that confirmation. After a sale closes the last position, a
+fresh P&L sample can settle over two quiet seconds if the nonzero change
+in realized P&L has the same sign as the closing fills' USD total and
+matches it within five cents.
+The original sample timestamp is preserved.
+
 Shutdown uses a separate cancellation grace to reconcile and cancel only
 this run's orders confirmed open on client 276. It rechecks account holdings
 after the cancellation attempt. The unique, private JSON file under

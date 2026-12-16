@@ -126,6 +126,7 @@ class EquityRunner:
     def _order_check(
         self, series: BarSeries, quote: Quote, expected: Decimal, at: datetime | None, *,
         boundary: datetime | None = None,
+        decision: AccountSnapshot | None = None,
     ) -> OrderCheck:
         """Recheck the decision after the broker's blocking account/contract requests."""
         def check(con_id: int) -> None:
@@ -150,6 +151,9 @@ class EquityRunner:
             snap = self.broker.snapshot()
             if boundary is not None:
                 pnl = self._fresh_pnl(snap, checked)
+                if (pnl is None and decision is not None
+                        and self.broker._flat_risk_unchanged(decision)):
+                    pnl = self._fresh_pnl(decision, checked)
                 if pnl is None or self._pnl_baseline is None:
                     raise BrokerError("Broker P&L became stale before submission")
                 if self._loss_breached(pnl):
@@ -1000,6 +1004,7 @@ class EquityRunner:
                     key=uuid5(UUID(self.run_id), str(int(previous.timestamp()))).hex,
                     check=self._order_check(
                         series, quote, held, None if real_clock else at, boundary=current,
+                        decision=snap,
                     ),
                 )
             except _LateLossLimit as exc:

@@ -212,9 +212,7 @@ def test_stale_mark_and_quantity_only_update_cannot_confirm(broker, trading_cloc
     runner.stop()
 
 
-def test_sell_false_gain_blocks_at_final_submission_and_can_confirm_with_offset_baseline(
-    broker, trading_clock,
-):
+def pending_sell(broker, trading_clock, baseline):
     runner, series, opened = buy(broker, trading_clock)
     fill(broker, opened + timedelta(seconds=1))
     mark(broker, opened + timedelta(seconds=2), 1)
@@ -231,12 +229,68 @@ def test_sell_false_gain_blocks_at_final_submission_and_can_confirm_with_offset_
     at = next_bar(series)
     trading_clock.current = at
     # A separately validated generation may have a different day/component baseline.
-    pnl(broker, at, "7", "40", "12", request=3)
+    pnl(broker, at, *baseline, request=3)
     broker._record("pnl_validated", dict(request_id=3))
     broker._adapter.allocate_id.return_value = 11
     assert runner.step(series, quote(at), at=at) == 11
     fill(broker, at + timedelta(seconds=1), side="SLD", oid=11)
     mark(broker, at + timedelta(seconds=2), 0)
+    broker._adapter.refresh = refresh
+    return runner, at
+
+
+@pytest.mark.parametrize("reported, readings, elapsed, accepted", [
+    ("-2.066701", [("0", "0", "0"), ("-2.066698", "0", "-2.066701")], 3, True),
+    ("-2", [("0", "0", "0")], 3, False),
+    (None, [("-2", "0", "-2")], 3, False),
+    ("-2", [("-3", "0", "-3")], 3, False),
+    ("-0.02", [("0.01", "0", "0")], 3, False),
+    ("-0.02", [("0.01", "0", "0.01")], 3, False),
+    ("-2", [("-2", "0", "-2"), ("0", "0", "0")], 3, False),
+    ("-2", [("0", "0", "0"), ("-2", "0", "-2")], 2, False),
+])
+def test_quiet_flat_exit_requires_settled_matching_realized_pnl(
+    broker, trading_clock, monkeypatch, reported, readings, elapsed, accepted,
+):
+    runner, at = pending_sell(broker, trading_clock, ("-1", "-1", "0"))
+    broker._record("fee", dict(exec_id="fill-11", commission="1", fee_currency="USD",
+                               realized_pnl=reported))
+    start = at + timedelta(seconds=3)
+    renewal(broker, start, readings, request=4)
+    monkeypatch.setattr("pyibquant.broker.FILL_PNL_CONFIRM_TIMEOUT", 0.1)
+    checked = start + timedelta(seconds=elapsed)
+    if accepted:
+        assert broker.confirm_fill_pnl(at=checked)
+        assert broker.snapshot().pnl["received_at"] == (start + timedelta(seconds=1)).isoformat()
+    else:
+        with pytest.raises(BrokerError, match="timed out"):
+            broker.confirm_fill_pnl(at=checked)
+        assert broker.snapshot().pnl["fill_pending"]
+    runner.stop()
+
+
+def test_quiet_exit_wakes_after_settle_without_another_callback(broker, trading_clock, monkeypatch):
+    runner, at = pending_sell(broker, trading_clock, ("-1", "-1", "0"))
+    broker._record("fee", dict(exec_id="fill-11", commission="1", fee_currency="USD",
+                               realized_pnl="-2"))
+    trading_clock.current = at + timedelta(seconds=3)
+    renewal(broker, trading_clock.current, [("-2", "0", "-2")], request=4)
+
+    def advance_clock(timeout):
+        assert timeout == pytest.approx(2)
+        trading_clock.current += timedelta(seconds=timeout)
+
+    with monkeypatch.context() as clock:
+        clock.setattr(broker._changed, "wait", advance_clock)
+        assert broker.confirm_fill_pnl()
+    assert trading_clock.current == at + timedelta(seconds=5)
+    runner.stop()
+
+
+def test_sell_false_gain_blocks_at_final_submission_and_can_confirm_with_offset_baseline(
+    broker, trading_clock,
+):
+    runner, at = pending_sell(broker, trading_clock, ("7", "40", "12"))
     pnl(broker, at + timedelta(seconds=2), "107.17", "40", "12", request=3)
     assert broker.snapshot().pnl["fill_pending"]
     renewal(broker, at + timedelta(seconds=3), [
@@ -248,6 +302,8 @@ def test_sell_false_gain_blocks_at_final_submission_and_can_confirm_with_offset_
     assert broker.account_risk()["stop"] is None
 
     # This later burst arrives during the next submission's account refresh.
+    refresh = broker._adapter.refresh
+
     def false_gain(account):
         refresh(account)
         pnl(broker, at + timedelta(seconds=8), "107.17", "0", "52.05", request=4)

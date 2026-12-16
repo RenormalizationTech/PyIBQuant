@@ -122,8 +122,10 @@ class RoundTripRunner(EquityRunner):
             raise BrokerError("AAPL regular-session exit buffer is unavailable")
 
     def _order_check(self, series: BarSeries, quote: Quote, expected: Decimal,
-                     at: datetime | None, *, boundary: datetime | None = None) -> OrderCheck:
-        check = super()._order_check(series, quote, expected, at, boundary=boundary)
+                     at: datetime | None, *, boundary: datetime | None = None,
+                     decision: AccountSnapshot | None = None) -> OrderCheck:
+        check = super()._order_check(series, quote, expected, at, boundary=boundary,
+                                     decision=decision)
 
         def check_account(con_id: int) -> None:
             check(con_id)

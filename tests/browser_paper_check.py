@@ -50,7 +50,7 @@ def main():
             page.select_option("#run-select", index=0)
             page.select_option("#run-select", index=options - 1)
             assert page.locator("#run-orders table").count() <= 1
-            page.locator("section").filter(has=page.locator("#run-select")).screenshot(
+            page.locator("#run-details").screenshot(
                 path=str(output / "strategy-runs-desktop.png")
             )
         page.set_viewport_size({"width": 390, "height": 844})

@@ -844,6 +844,28 @@ class PaperBroker:
         ))
         return signature, observed
 
+    def _flat_exit_pnl_matches(self, key: str) -> bool:
+        """Corroborate a quiet flat account against the closing fills' USD fee reports."""
+        order = self._orders[key]
+        if order.get("side") != "SELL" or self.base_currency() != "USD" or any(
+            money(position.get("quantity")) != 0 for position in self._positions.values()
+        ):
+            return False
+        sample = _pnl_components(self._pnl)
+        before = _pnl_components(order["fill_pnl_reference"])
+        if sample is None or before is None or sample[1] != 0 or not any(sample):
+            return False
+        change = Decimal(0)
+        for fill in self._order_executions(key):
+            realized = money(fill.get("realized_pnl"))
+            if realized is None or fill.get("fee_currency") != "USD":
+                return False
+            change += realized
+        observed = sample[2] - before[2]
+        if not (observed < 0 and change < 0 or observed > 0 and change > 0):
+            return False
+        return abs(observed - change) <= FILL_PNL_COMPONENT_TOLERANCE
+
     def confirm_fill_pnl(self, *, at: datetime | None = None, retry: bool = False) -> bool:
         """Hold submissions until terminal fills, holdings and renewed P&L agree."""
         with self._commands:
@@ -883,18 +905,29 @@ class PaperBroker:
                         raise BrokerError("Fill evidence changed during P&L confirmation")
                     received = _timestamp(self._pnl.get("received_at"))
                     first = self._pnl_coherent_since
+                    wait = max(0, deadline - monotonic())
                     if (
                         self._pnl.get("request_id") == request_id
                         and received is not None and first is not None and observed <= first
                         and 0 <= (checked - received).total_seconds() <= 15
-                        and (received - first).total_seconds() >= PNL_SETTLE_SECONDS
                     ):
-                        self._record("fill_pnl_confirmed", dict(
-                            order_key=key, request_id=request_id,
-                            sample_received_at=self._pnl["received_at"], daily=self._pnl["daily"],
-                        ), checked.isoformat())
-                        return True
-                    self._changed.wait(max(0, deadline - monotonic()))
+                        settled = (received - first).total_seconds() >= PNL_SETTLE_SECONDS
+                        # TWS may stop emitting updates once the last position closes.
+                        # In that case require independent realized P&L evidence and
+                        # a full quiet interval since the latest fresh callback.
+                        if not settled and self._flat_exit_pnl_matches(key):
+                            remaining = PNL_SETTLE_SECONDS - (checked - received).total_seconds()
+                            settled = remaining <= 0
+                            if not settled and at is None:
+                                wait = min(wait, remaining)
+                        if settled:
+                            self._record("fill_pnl_confirmed", dict(
+                                order_key=key, request_id=request_id,
+                                sample_received_at=self._pnl["received_at"],
+                                daily=self._pnl["daily"],
+                            ), checked.isoformat())
+                            return True
+                    self._changed.wait(wait)
                 self._fill_pnl_deadline = 0
             raise BrokerError("Fresh post-order P&L confirmation timed out; orders remain blocked")
 
@@ -1127,6 +1160,21 @@ class PaperBroker:
             )
         )
         return funds, executions, fees
+
+    def _flat_risk_unchanged(self, decision: AccountSnapshot) -> bool:
+        """Recheck a decision's same-session flat proof after the final account refresh."""
+        with self._lock:
+            if (decision.session != self.session or decision.account != self.account
+                    or decision.pnl.get("risk_source") != "flat_account_reconciliation"
+                    or self._fill_pnl_order is not None or self._pnl_reference is None):
+                return False
+            trusted = dict(decision.pnl)
+            trusted.pop("risk_source")
+            trusted.pop("risk_confirmed_at", None)
+            return (
+                trusted == self._validated_pnl == self._pnl
+                and self._flat_risk_reference() == self._pnl_reference
+            )
 
     def refresh_risk(self, *, timeout: float = 5) -> AccountSnapshot:
         """Confirm quiet flat-account risk with a fresh download, else renew P&L.

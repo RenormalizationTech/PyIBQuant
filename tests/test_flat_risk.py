@@ -38,18 +38,40 @@ def test_quiet_flat_zero_is_confirmed_without_renewing_or_restamping_pnl(broker)
     broker._adapter.cancel_order.assert_not_called()
 
 
-def test_runner_can_make_a_new_decision_with_confirmed_flat_risk(broker, monkeypatch):
+@pytest.mark.parametrize("cash_changed", [False, True])
+def test_runner_rechecks_confirmed_flat_risk_at_submission(broker, monkeypatch, cash_changed):
     series = feed()
     runner = running(broker, series, dry=False)
     at = advance(series)
-    monkeypatch.setattr("pyibquant.broker.now", lambda: at.isoformat())
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at.astimezone(tz)
+
+    monkeypatch.setattr("pyibquant.broker.datetime", Clock)
+    monkeypatch.setattr("pyibquant.trading.funding.datetime", Clock)
     broker.refresh_risk = PaperBroker.refresh_risk.__get__(broker)
     broker.refresh_pnl = Mock(side_effect=BrokerError("No replacement P&L callback"))
-    broker.submit_limit = Mock(return_value=10)
-    assert runner.step(series, quote(at), at=at) == 10
-    assert runner.status == "running" and runner._pnl_baseline == 0
+    if cash_changed:
+        refresh = broker._adapter.refresh
+        first = broker._adapter.calls
+
+        def change_after_decision(account):
+            refresh(account)
+            if broker._adapter.calls > first + 1:
+                drain(broker)
+                broker._record("value", dict(tag="CashBalance", currency="USD", value="999",
+                                             source="account_summary"))
+
+        broker._adapter.refresh = change_after_decision
+        assert runner.step(series, quote(at), at=at) is None
+        assert "stale before submission" in runner.reason
+        broker._adapter.send_order.assert_not_called()
+    else:
+        assert runner.step(series, quote(at), at=at) == 10, runner.reason
+        assert runner.status == "running" and runner._pnl_baseline == 0
+        broker._adapter.send_order.assert_called_once()
     broker.refresh_pnl.assert_not_called()
-    broker.submit_limit.assert_called_once()
     runner.stop()
 
 
