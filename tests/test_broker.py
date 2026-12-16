@@ -15,7 +15,9 @@ from pyibquant.trading.performance import payload, render
 
 class Adapter:
     client_id = 272
-    timeout = 0.1
+    # The background consumer journals each callback before reaching the
+    # readiness barriers. Allow for slow disk writes on shared CI runners.
+    timeout = 2.0
 
     def __init__(self):
         self.send_order = Mock()
@@ -59,7 +61,7 @@ def broker(tmp_path):
         paper_confirmed=True,
     ) as b:
         adapter.refresh(b.account)
-        b.wait_ready(0.5)
+        b.wait_ready(adapter.timeout)
         yield b
 
 

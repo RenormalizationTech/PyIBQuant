@@ -12,8 +12,9 @@ ruff check src examples tests
 mypy
 ```
 
-CI runs these checks independently on Python 3.11–3.14 with only the development
-dependencies installed. Use `python -m pytest -q -rs` to see which optional
+CI runs pytest on Python 3.11 and 3.14 with only the development dependencies
+installed. Ruff and mypy run once on Python 3.11. The documentation workflow
+also uses Python 3.11. Use `python -m pytest -q -rs` to see which optional
 tests were skipped. The offline suite never connects to a broker or sends orders.
 
 For IBKR adapter changes, also run the suite with the

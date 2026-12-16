@@ -21,7 +21,7 @@
   attributed runs and inspect execution markers on the paper dashboard.
 - Separate the live dashboard from exported HTML reports. Add a one-share
   AAPL paper round trip that checks commissions and post-fill P&L on both legs.
-- Run offline tests and static checks in CI for Python 3.11 through 3.14.
+- Run offline tests on Python 3.11 and 3.14 in CI, with Ruff and mypy on 3.11.
 
 ## 0.1.0.dev1
 
