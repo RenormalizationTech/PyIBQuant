@@ -90,7 +90,7 @@ def test_failed_save_preserves_destination(tmp_path):
 
 
 @pytest.mark.parametrize('mutation', [
-    'checksum', 'nested_checksum', 'duplicate', 'version', 'bars',
+    'checksum', 'nested_checksum', 'duplicate', 'version', 'boolean_version', 'bars',
 ])
 def test_integrity_and_structural_checks(tmp_path, mutation):
     target = collection().save(tmp_path / 'inputs.json')
@@ -102,6 +102,8 @@ def test_integrity_and_structural_checks(tmp_path, mutation):
         entry['dataset']['sha256'] = 'invalid'
     elif mutation == 'duplicate':
         doc['payload']['datasets'].append(entry)
+    elif mutation == 'boolean_version':
+        doc['version'] = True
     elif mutation == 'version':
         doc['version'] = 100
     else:

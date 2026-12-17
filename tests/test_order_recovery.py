@@ -114,7 +114,7 @@ def test_new_unknown_send_persists_origin_client(broker):
     assert event["payload"]["client_id"] == 272
 
 
-def execution(b, *, quantity="1", price="99", exec_id="execution-1"):
+def execution(b, *, quantity="1", price="99", exec_id="execution-1", cumulative=None):
     b.enqueue(
         "execution",
         dict(
@@ -124,7 +124,7 @@ def execution(b, *, quantity="1", price="99", exec_id="execution-1"):
             con_id=100,
             currency="USD",
             side="BOT",
-            cumulative_quantity=quantity,
+            cumulative_quantity=quantity if cumulative is None else cumulative,
             quantity=quantity,
             price=price,
         ),
@@ -314,3 +314,64 @@ def test_unconfirmed_cancel_keeps_identity_and_never_resends(broker):
     assert broker.funding()["usable"] is None
     broker._adapter.cancel_order.assert_called_once_with(10)
     broker._adapter.send_order.assert_called_once()
+
+
+def test_missing_history_then_corrected_fill_and_late_fee_across_restarts(broker):
+    row = completed_row(broker, status="Filled", filled="1")
+    broker._adapter.completed_orders.return_value = []
+    assert not broker.reconcile().clear
+    assert broker.funding()["usable"] is None
+    broker._adapter.send_order.assert_called_once()
+    path = broker.journal.path
+    broker.close()
+
+    trade = "0000e1a7.5fdf05ca.01"
+    adapter = Adapter()
+    adapter.completed_orders = Mock(return_value=[row])
+    with PaperBroker(adapter, path, account="DUABC123") as recovered:
+        assert recovered.reconcile().clear
+        assert recovered.funding()["usable"] is None
+        execution(recovered, exec_id=trade + ".01")
+        recovered._record("fee", dict(exec_id=trade + ".01", commission=".35", fee_currency="USD"))
+        execution(recovered, exec_id=trade + ".02", price="98")
+        assert recovered.strategy_ledger("strategy").commissions is None
+        assert recovered.funding()["usable"] is None
+        adapter.send_order.assert_not_called()
+
+    adapter = Adapter()
+    with PaperBroker(adapter, path, account="DUABC123") as replay:
+        assert replay.reconcile().clear
+        execution(replay, exec_id=trade + ".01")
+        assert replay.funding()["usable"] is None
+        for _ in range(2):
+            replay._record("fee", dict(exec_id=trade + ".02", commission=".41", fee_currency="USD"))
+        ledger = replay.strategy_ledger("strategy")
+        assert ledger.complete and ledger.execution_count == 1
+        assert ledger.cash_flow == -98 and ledger.commissions == Decimal(".41")
+        assert Decimal(replay.funding()["usable"]) == Decimal("401.59")
+        adapter.send_order.assert_not_called()
+
+
+def test_second_partial_fill_arrives_after_disconnect_before_first_fee(broker):
+    broker.max_quantity = 2
+    broker.submit_limit("AAPL", "BUY", 2, 100, tag="strategy")
+    execution(broker, exec_id="first", price="99")
+    broker._record("disconnected", {"message": "socket closed"})
+    path = broker.journal.path
+    broker.close()
+
+    adapter = Adapter()
+    with PaperBroker(adapter, path, account="DUABC123") as recovered:
+        recovered._record("fee", dict(exec_id="second", commission=".20", fee_currency="USD"))
+        execution(recovered, exec_id="second", price="98", cumulative="2")
+        execution(recovered, exec_id="first", price="99")
+        execution(recovered, exec_id="second", price="98", cumulative="2")
+        assert recovered.reconcile().clear
+        assert recovered.funding()["usable"] is None
+        recovered._record("fee", dict(exec_id="first", commission=".30", fee_currency="USD"))
+        ledger = recovered.strategy_ledger("strategy")
+        assert ledger.complete and ledger.execution_count == 2
+        assert ledger.positions == ((100, Decimal(2)),)
+        assert ledger.cash_flow == -197 and ledger.commissions == Decimal(".50")
+        assert Decimal(recovered.funding()["usable"]) == Decimal("302.50")
+        adapter.send_order.assert_not_called()

@@ -8,12 +8,14 @@
 - [Daily equity backtest](#fixed-size-daily-equity-backtest)
 - [Intraday option backtest](#fixed-size-intraday-option-backtest)
 - [General strategy simulator](#general-strategy-simulator)
+- [Scheduled portfolios](#scheduled-portfolios)
 
-All functions here run offline. They do not submit broker orders. For a complete
-synthetic example of both equity simulation APIs, run:
+All functions on this page run offline and never submit broker orders.
+Try these examples with synthetic prices.
 
 ```sh
 python examples/quickstart_offline.py
+python examples/portfolio_rebalance.py
 ```
 
 ## Signals and calculations
@@ -389,3 +391,58 @@ the result API above. Metrics include rejected orders and filled orders;
 equity points distinguish `close` and `open` phases, so do not assume one point
 per input candle. Logs retain fingerprints, assertions, strategy/model settings,
 order statuses and costs. These results model assumptions, not broker executions.
+
+## Scheduled portfolios
+
+The [two-stock walkthrough](BACKTESTING.md#rebalance-a-portfolio) builds the
+`feeds` and benchmark used below. The function returns a
+`pyibquant.portfolio.PortfolioResult`.
+
+```python
+from datetime import date
+from pyibquant.portfolio import simulate_portfolio
+from pyibquant.simulation import NextOpen
+
+result = simulate_portfolio(
+    feeds,
+    {date(2026, 1, 5): {"A": 0.50, "B": 0.25}, date(2026, 1, 6): {"B": 0.75}},
+    benchmark=benchmark, initial_cash=1000, execution=NextOpen(commission=1),
+)
+```
+
+- `feeds` maps labels to daily, regular-hours USD equity [feeds](#general-strategy-simulator).
+  All feeds, including the optional benchmark, must share dates and session
+  time zones. Supply `expected_starts` to catch gaps common to every feed.
+- `schedule` maps decision dates to complete target weights. Use at least
+  one supplied date with a later open. Weights must be nonnegative and sum
+  to at most one. Missing labels target zero. An empty weight map exits
+  all holdings. Unscheduled dates leave holdings unchanged.
+- At each scheduled close the simulator rounds each target down to whole
+  shares using equity × weight / closing price. It submits differences from
+  current holdings, sells first, in ascending label order within each side.
+  At the next supplied open, gaps, costs and settlement can make a purchase
+  unaffordable. The order is rejected in full without an automatic retry.
+  Sizing reserves no cash for fees. A 100% target can therefore fail even
+  if the opening price is unchanged.
+- Defaults are `initial_cash=10000`, zero-cost `NextOpen()`, no benchmark and
+  [immediate funding](#offline-funding). Pass `funding_mode="cash"` and
+  optionally `settlement_policy` to delay reuse of sale proceeds.
+
+### Portfolio results
+
+`result.simulation` contains the underlying orders, fills, equity curve and
+positions. `result.to_dict()` includes those results, the schedule and
+provenance, dates, returns and metrics. The benchmark uses closing prices without trading costs
+and generates no orders.
+
+| Field or metric | Definition |
+|---|---|
+| `dates`, `returns` | Each close-to-close portfolio return ends on the corresponding date in `dates[1:]`. |
+| `benchmark_returns`, `active_returns` | Benchmark returns and portfolio minus benchmark returns over the same intervals. |
+| `turnover` | Sum of each fill's absolute traded value divided by preceding close equity. Both buys and sells count. |
+| `benchmark_total_return`, `excess_return` | Last benchmark close divided by first, minus one. Excess is the difference between the two full-period returns. |
+| `volatility`, `tracking_error` | Sample standard deviations of portfolio and active returns, respectively, per observed interval without annualization. |
+
+Use `result.metrics()` for the summary, including commissions and slippage.
+Risk measures require at least two returns. Missing risk estimates and
+benchmark-dependent values without a benchmark are `None`.

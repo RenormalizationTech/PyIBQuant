@@ -78,7 +78,7 @@ def test_save_failure_leaves_original_dataset_and_no_temporary_files(tmp_path):
 
 
 @pytest.mark.parametrize('mutation', [
-    'checksum', 'version', 'duplicate', 'kind', 'coverage', 'range',
+    'checksum', 'version', 'boolean_version', 'duplicate', 'kind', 'coverage', 'range',
 ])
 def test_invalid_documents_rejected_even_with_recomputed_digest(tmp_path, mutation):
     import hashlib
@@ -90,6 +90,8 @@ def test_invalid_documents_rejected_even_with_recomputed_digest(tmp_path, mutati
     payload = doc['payload']
     if mutation == 'checksum':
         payload['bars'][0]['close'] = 1
+    elif mutation == 'boolean_version':
+        doc['version'] = True
     elif mutation == 'version':
         doc['version'] = 999
     elif mutation == 'duplicate':

@@ -39,6 +39,7 @@ nav:
       - Programmable strategies: PROGRAMMABLE_PAPER.md
       - Dashboard and reports: DASHBOARD.md
   - API reference:
+      - Compatibility and upgrades: COMPATIBILITY.md
       - Market data and datasets: API.md
       - Research and simulation: RESEARCH.md
       - Paper accounts and runners: PAPER_TRADING.md

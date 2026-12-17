@@ -206,7 +206,8 @@ class BarDatasetCollection(Mapping[str, BarDataset]):
         """Verify the collection and each constituent dataset without any broker access."""
         document = json.loads(Path(path).expanduser().read_text(encoding='utf-8'))
         try:
-            if document['format'] != 'pyibquant.collection' or document['version'] != 1:
+            if (document['format'] != 'pyibquant.collection'
+                    or type(document['version']) is not int or document['version'] != 1):
                 raise ValueError('Unsupported collection format/version')
             payload = document['payload']
             if hashlib.sha256(_encoded(payload).encode()).hexdigest() != document['sha256']:

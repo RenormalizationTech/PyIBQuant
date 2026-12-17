@@ -55,8 +55,8 @@ common order budgets and stops. Recovery reconnects into a paused state.
 ## Open work
 
 The version numbers and validation periods below are planning targets.
-Prioritize paper-account reliability. Offline portfolio research can proceed
-in parallel using frozen data and the existing multi-feed simulator.
+Prioritize paper-account reliability. Portfolio research can proceed
+in parallel on frozen datasets.
 
 ### P0 — Settlement and recovery evidence
 
@@ -67,7 +67,7 @@ in parallel using frozen data and the existing multi-feed simulator.
 - **Recovery.** Paper checks recovered a working order after a disconnect,
   reconstructed a missed cancellation and restored an overnight holding
   after restarting TWS. The strategy resumed explicitly and closed the
-  position once. Verify a fill during disconnection separately.
+  position once. Verify a fill during a paper disconnect separately.
 - **Five consecutive sessions.** Continue the same run with a zero-share
   target. Confirm each session processes a new bar without another order.
   Record daily P&L baselines, remaining lifetime budget and reconciliation
@@ -81,12 +81,11 @@ margin model would also need financing costs, maintenance and liquidation rules.
 
 ### 0.1 — Research and paper-trading foundation
 
-- Define the public Python and CLI interfaces, versioning rules and migration
-  policy for datasets, profiles, checkpoints and journals.
-- Cover partial fills, delayed commissions, execution corrections and gaps
-  in completed-order history with repeatable offline tests. Verify that replay
-  counts each execution once and keeps ambiguous orders blocked. Record natural
-  partial fills separately when they occur in paper trading.
+- Apply the [compatibility policy](../docs/COMPATIBILITY.md) to each release.
+  Test upgrades using files saved by the preceding release.
+- Offline tests cover partial fills, delayed commissions, corrections and
+  missing order history across restarts. Record natural partial fills in
+  paper trading and add regression cases for new broker behavior.
 - Review public Git history, author identities and GitHub-hosted artifacts.
   Check examples, parameters and manual procedures against the release candidate.
 - Add a macOS installation check alongside Linux in release validation.
@@ -106,19 +105,18 @@ Install each in fresh macOS and Linux environments and reproduce the
 - Exercise the [rebalance check](../examples/paper_rebalance_check.py) with
   a preexisting test holding. Verify the sale and resulting cash and position
   before the next purchase. The December run started flat.
-- Exercise opens, closes, early closes, holidays and fills during disconnection
-  with replayable fixtures. Review the settlement calendar before a trade or
+- Replay opens, closes, early closes and holidays in offline tests.
+  Review the settlement calendar before a trade or
   settlement falls outside its current 2026–2027 bounds. Preserve the policy
   version for existing journals.
-- Extend [portfolio simulation](../docs/BACKTESTING.md) with target weights,
-  scheduled rebalancing, turnover and benchmark-relative return and risk.
-  Specify how missing bars, whole-share rounding, cash constraints and costs
-  affect each rebalance.
+- Validate [scheduled portfolios](../docs/RESEARCH.md#scheduled-portfolios)
+  on frozen historical inputs. The synthetic example covers whole shares,
+  costs, turnover and benchmark-relative performance.
 
 **Milestone check.** Reconcile each session with no unexplained differences
 in orders, positions, cash or fees. Demonstrate that a restart cannot duplicate
-an order. Reproduce a multi-symbol example against hand-calculated holdings,
-cash, costs and benchmark returns.
+an order. Check a frozen historical portfolio against independently
+calculated holdings, cash, costs and benchmark returns.
 
 ### 0.3 — Concurrent strategies and walk-forward evaluation
 

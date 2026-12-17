@@ -21,6 +21,7 @@ open. Real-money trading is unsupported.
 
 ## API reference
 
+- [Compatibility and upgrades](COMPATIBILITY.md)
 - [Market data, quotes and datasets](API.md)
 - [Research and simulation](RESEARCH.md)
 - [Paper accounts, orders and runners](PAPER_TRADING.md)

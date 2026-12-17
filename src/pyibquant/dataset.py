@@ -382,7 +382,8 @@ class BarDataset:
     @classmethod
     def _from_document(cls, document: Any) -> BarDataset:
         try:
-            if document["format"] != "pyibquant.bars" or document["version"] != 1:
+            if (document["format"] != "pyibquant.bars"
+                    or type(document["version"]) is not int or document["version"] != 1):
                 raise ValueError("Unsupported dataset format/version")
             payload = document["payload"]
             digest = hashlib.sha256(_encoded(payload).encode()).hexdigest()

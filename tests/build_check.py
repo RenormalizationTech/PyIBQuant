@@ -61,6 +61,7 @@ def main() -> None:
                              'examples/BRK_study/README.md', 'examples/BRK_study/inputs.py',
                              'mkdocs.yml', 'docs/stylesheets/extra.css', 'docs/STRATEGY_LAB.md',
                              'docs/BACKTESTING.md', 'CONTRIBUTING.md',
+                             'docs/COMPATIBILITY.md', 'examples/portfolio_rebalance.py',
                              'contributing/ARCHITECTURE.md', 'contributing/DOCUMENTATION.md'):
                 assert any(name.endswith('/' + required) for name in names), required
             assert not any('/charts/' in name or '/.venv/' in name or '/.git/' in name
@@ -95,7 +96,9 @@ def main() -> None:
         python = environment / 'bin/python'
         run(str(python), '-m', 'pip', 'install', '--no-index', '--no-deps', str(wheel))
         run(str(python), '-I', str(archive_root / 'tests/wheel_smoke.py'))
-        run(str(python), '-I', '-m', 'pyibquant', '--help')
+        run(str(python), '-I', str(archive_root / 'examples/portfolio_rebalance.py'))
+        for command in ((), ('chart',), ('cache',), ('paper', 'preflight'), ('paper', 'status')):
+            run(str(python), '-I', '-m', 'pyibquant', *command, '--help')
         # Cache inspection intentionally requires the optional Parquet extra.
         cache_check = subprocess.run(
             [str(python), '-I', '-m', 'pyibquant', 'cache', 'inspect',

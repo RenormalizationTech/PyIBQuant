@@ -18,6 +18,7 @@ trading, see [Programmable equity strategies](PROGRAMMABLE_PAPER.md).
 - [5. Read the results](#5-read-the-results)
 - [6. Compare several strategies in Python](#6-compare-several-strategies-in-python)
 - [7. Write your own strategy](#7-write-your-own-strategy)
+  - [Rebalance a portfolio](#rebalance-a-portfolio)
 - [8. Worked example: intraday SPY range reversion](#8-worked-example-intraday-spy-range-reversion)
 - [9. What a backtest does not model](#9-what-a-backtest-does-not-model)
 
@@ -501,6 +502,27 @@ built-in above-SMA rules; a custom rule needs new code before paper trading.
 
 For a complete intraday strategy built from these pieces, see the
 [worked example](#8-worked-example-intraday-spy-range-reversion) below.
+
+### Rebalance a portfolio
+
+Run `python examples/portfolio_rebalance.py` for a synthetic two-stock
+example. The [example code](https://github.com/RenormalizationTech/PyIBQuant/blob/main/examples/portfolio_rebalance.py)
+starts with $1,000 and charges $1 per fill.
+
+| Decision at close | Trades at next open | Cash after fees | Equity at next close |
+|---|---|---:|---:|
+| Jan 5, 50% A and 25% B | Buy 5 A at $100 and 5 B at $50 | $248 | $1,048 |
+| Jan 6, 75% B and zero A | Sell 5 A at $110 and buy 10 B at $50 | $296 | $1,076 |
+
+The second decision targets 15 B shares because 75% of $1,048 buys
+15.72 shares at $50. The final close is $52, so equity is $296 + 15 × $52.
+The portfolio gained 7.6% after fees. The benchmark gained 2%, a difference
+of 5.6 percentage points. Gross turnover is 750/1000 + 1050/1048 ≈ 1.752.
+
+The example runs again with `funding_mode="cash"`. The $550 sale remains
+unsettled. Its $1 fee leaves $247 available, so the $501 purchase is
+rejected. The portfolio keeps five B shares and ends at $1,057. See the
+[portfolio API](RESEARCH.md#scheduled-portfolios) for timing and risk metrics.
 
 ## 8. Worked example: intraday SPY range reversion
 

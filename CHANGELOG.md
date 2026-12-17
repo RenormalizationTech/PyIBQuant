@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Simulate scheduled daily equity portfolios with whole shares, trading costs,
+  turnover, benchmark returns and tracking error.
+- Document public interfaces and upgrade rules. Dataset and collection readers
+  now require integer version markers, consistent with CSV metadata.
+- Test recovery of multiple partial fills, delayed fees and corrected executions
+  across reconnects and restarts.
 - Add optional delayed cash settlement to offline equity, option and multi-feed
   simulations. Immediate reuse remains the default. Paper funding limits are unchanged.
   Results record the funding mode and settlement policy. Check `available_cash`

@@ -28,6 +28,13 @@ checks intentionally send bounded paper orders. Do not run them as part of a
 generic CI job or documentation build. Keep observation, paper execution and
 synthetic fills clearly separated.
 
+## Compatibility review
+
+Check the [compatibility policy](docs/COMPATIBILITY.md) before changing public
+calls, CLI flags, defaults or saved formats. Retain a regression test for the
+previous behavior. For a format change, test a file from the previous writer
+and an unsupported version. Document migration and rollback in the changelog.
+
 ## Source layout
 
 - `src/pyibquant/`: public containers, market entry point and research APIs
