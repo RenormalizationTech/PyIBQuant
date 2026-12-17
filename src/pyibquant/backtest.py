@@ -12,7 +12,9 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Literal
 
+from ._offline_funding import Funding, FundingMode, format_backtest_curve, funding_settings
 from .dataset import BarDataset
+from .trading.funding import SettlementPolicy
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,11 @@ class EquityPoint:
     equity: float
     period_return: float
     drawdown: float
+    _available_cash: float | None = None
+
+    @property
+    def available_cash(self) -> float:
+        return self.cash if self._available_cash is None else self._available_cash
 
 
 @dataclass(frozen=True)
@@ -77,6 +84,8 @@ class BacktestResult:
     equity_curve: tuple[EquityPoint, ...]
     warnings: tuple[str, ...]
     _input_metadata_json: str
+    funding_mode: FundingMode = 'immediate'
+    settlement_policy: SettlementPolicy | None = None
 
     def metrics(self) -> dict[str, Any]:
         """Fractional returns/drawdown; ending positions are marked at last close."""
@@ -87,6 +96,7 @@ class BacktestResult:
                       if last_entry is not None else 0.0)
         return dict(
             initial_cash=self.initial_cash, final_cash=last.cash,
+            final_available_cash=last.available_cash,
             final_equity=last.equity, ending_shares=last.shares,
             total_return=last.equity / self.initial_cash - 1,
             max_drawdown=min(point.drawdown for point in self.equity_curve),
@@ -103,6 +113,7 @@ class BacktestResult:
         """Return independent JSON-compatible assumptions, provenance and results."""
         result = asdict(self)
         result.pop('_input_metadata_json')
+        format_backtest_curve(result)
         result['input_metadata'] = json.loads(self._input_metadata_json)
         result['metrics'] = self.metrics()
         result['schema_version'] = 1
@@ -111,7 +122,8 @@ class BacktestResult:
             sizing='fixed_whole_shares', cash_borrowing=False, shorting=False,
             final_position='marked_at_last_close', price_basis='split_adjusted',
             dividends=False, interest=False, volume_constraints=False,
-            settlement_constraints=False, taxes=False,
+            settlement_constraints=self.funding_mode == 'cash', taxes=False,
+            **funding_settings(self.funding_mode, self.settlement_policy),
         )
         # Round-trip converts date values and tuples without exposing mutable state.
         return json.loads(json.dumps(result, default=_json_date, allow_nan=False))
@@ -152,6 +164,7 @@ def backtest_equity(
     dataset: BarDataset, signals: Iterable[bool], *, finalized_through: date,
     initial_cash: float = 10_000, shares: int = 1, commission: float = 0,
     slippage_bps: float = 0, expected_dates: Iterable[date] | None = None,
+    funding_mode: FundingMode = 'immediate', settlement_policy: SettlementPolicy | None = None,
 ) -> BacktestResult:
     """Simulate fixed whole-share long/flat targets on daily regular-hours equities.
 
@@ -161,6 +174,7 @@ def backtest_equity(
     the next target retries at the next open. No borrowing, shorting, forced final
     sale, dividends, interest or volume-based fill model. The last signal cannot
     execute. Slippage moves buys up and sells down; flat commission is per fill.
+    In USD cash mode, sale proceeds become available on the policy's settlement date.
 
     Inputs must be complete fixed-range split-adjusted TRADES equity bars with
     multiplier one. Prices and quantities remain in that adjusted price basis;
@@ -187,6 +201,7 @@ def backtest_equity(
             raise ValueError(f'{name} must be a finite nonnegative number')
     if initial_cash == 0 or slippage_bps >= 10_000:
         raise ValueError('initial_cash must be positive and slippage_bps below 10000')
+    funding = Funding(float(initial_cash), funding_mode, settlement_policy)
     metadata = dataset.metadata()
     if (metadata['interval'] != '1d' or metadata.get('asset_type') != 'equity'
             or metadata.get('multiplier') != 1 or metadata.get('data_type') != 'TRADES'
@@ -201,6 +216,8 @@ def backtest_equity(
         raise ValueError('Backtest requires at least two bars')
     if bars[-1].timestamp > finalized_through:
         raise ValueError('All input bars must be confirmed final through finalized_through')
+    funding.check_calendar(bars[0].timestamp, bars[-1].timestamp,
+                           currency=metadata.get('currency'), asset_type='STK')
     for bar in bars:
         if (min(bar.open, bar.high, bar.low, bar.close) <= 0
                 or bar.volume is None or bar.volume < 0
@@ -228,13 +245,13 @@ def backtest_equity(
         'Final positions are marked at the last close, without a forced exit '
         'or estimated exit costs.',
         'Bar finality is asserted by the caller, not established by provider download completion.',
-        'Settlement restrictions, taxes and account-specific broker rules are not modeled.',
+        'Taxes and account-specific broker rules are not modeled.',
     ])
     if not calendar_checked:
         warnings.append('Calendar coverage is unverified; '
                         'the next supplied bar may follow a data gap.')
-    cash, held = float(initial_cash), 0
-    peak, previous_equity = cash, cash
+    held = 0
+    peak = previous_equity = float(initial_cash)
     fills: list[Fill] = []
     trades: list[Trade] = []
     rejections: list[Rejection] = []
@@ -243,20 +260,20 @@ def backtest_equity(
     for index, bar in enumerate(bars):
         # Daily timestamps are validated by BarDataset; datetime is never used here.
         stamp = bar.timestamp
+        funding.advance(stamp)
         if index and targets[index - 1] != bool(held):
             side: Literal['buy', 'sell'] = 'sell' if held else 'buy'
             price = _finite(bar.open * (1 + (1 if side == 'buy' else -1) * slippage_bps / 10000))
             notional = _finite(shares * price)
             if price <= 0 or notional <= 0:
                 raise ValueError('Fill price or notional underflowed; inspect prices and costs')
-            next_cash = _finite(cash + (notional if side == 'sell' else -notional) - commission)
-            if next_cash < 0:
+            if not funding.fill(side, notional, commission, asset_type='STK'):
                 rejections.append(Rejection(bars[index - 1].timestamp, stamp, side,
                                             'insufficient_cash'))
             else:
-                cash = next_cash
                 fill = Fill(bars[index - 1].timestamp, stamp, side, shares, price,
-                            float(commission), _finite(shares * abs(price - bar.open)), cash)
+                            float(commission), _finite(shares * abs(price - bar.open)),
+                            funding.cash)
                 fills.append(fill)
                 if side == 'buy':
                     held, entry = shares, fill
@@ -269,10 +286,13 @@ def backtest_equity(
                         entry.commission + commission, pnl, _finite(pnl / cost),
                     ))
                     held, entry = 0, None
-        equity = _finite(cash + _finite(held * bar.close))
+        equity = _finite(funding.cash + _finite(held * bar.close))
         peak = max(peak, equity)
         change = _finite(equity / previous_equity - 1) if previous_equity else 0.0
-        curve.append(EquityPoint(stamp, cash, held, bar.close, equity, change, equity / peak - 1))
+        curve.append(EquityPoint(
+            stamp, funding.cash, held, bar.close, equity, change, equity / peak - 1,
+            _available_cash=funding.available_cash if funding.policy else None,
+        ))
         previous_equity = equity
     return BacktestResult(
         metadata['symbol'], metadata.get('currency'), float(initial_cash), shares,
@@ -280,4 +300,5 @@ def backtest_equity(
         dataset.fingerprint(),
         targets, tuple(fills), tuple(trades), tuple(rejections), tuple(curve), tuple(warnings),
         json.dumps(metadata, sort_keys=True, allow_nan=False),
+        funding_mode, funding.policy,
     )

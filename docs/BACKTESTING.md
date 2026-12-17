@@ -14,6 +14,7 @@ trading, see [Programmable equity strategies](PROGRAMMABLE_PAPER.md).
 - [2. Save real daily data from IBKR](#2-save-real-daily-data-from-ibkr)
 - [3. Built-in strategies](#3-built-in-strategies)
 - [4. Settings shared by every run](#4-settings-shared-by-every-run)
+  - [Model settled cash in Python](#model-settled-cash-in-python)
 - [5. Read the results](#5-read-the-results)
 - [6. Compare several strategies in Python](#6-compare-several-strategies-in-python)
 - [7. Write your own strategy](#7-write-your-own-strategy)
@@ -126,6 +127,38 @@ bars, not executable bid/ask prices, and expiry day is unsupported.
 Costs are your assumptions, not IBKR's fees. Run each comparison with the same
 cash, size and costs, then repeat your favorite with higher costs.
 
+### Model settled cash in Python
+
+The Python APIs default to immediate reuse of sale proceeds. Choose
+`funding_mode="cash"` to require settlement before reuse. Try the five
+synthetic daily bars produced by `examples/quickstart_offline.py`. Start with
+$103 and charge $1 per fill. The Jan 6 purchase uses all $103. The Jan 7
+sale credits $104 to total cash and debits its $1 commission immediately.
+Available cash stays at zero until Jan 8, when settlement funds the next
+purchase.
+
+```python
+from datetime import date
+from pyibquant import BarDataset
+from pyibquant.backtest import backtest_equity
+
+dataset = BarDataset.load("charts/quickstart/demo.bars.json")
+result = backtest_equity(
+    dataset, [True, False, True, True, False],
+    finalized_through=date(2026, 1, 9), initial_cash=103, commission=1,
+    funding_mode="cash",
+)
+sale = result.equity_curve[2]
+assert sale.timestamp == date(2026, 1, 7)
+assert (sale.cash, sale.available_cash, sale.equity) == (103, 0, 103)
+assert result.fills[-1].execution_date == date(2026, 1, 8)
+```
+
+The option backtest and general simulator accept the same funding settings.
+An intraday sale followed by a purchase on the same day needs other
+available cash. The policy must cover settlement after the last possible
+sale in each feed. See [offline funding settings and calendar rules](RESEARCH.md#offline-funding).
+
 ## 5. Read the results
 
 This section assumes you ran the 20-day above-SMA command from step 3, which saved
@@ -144,6 +177,7 @@ Your AAPL numbers will differ, but the layout is the same.
 {
   "initial_cash": 1000.0,
   "final_cash": 994.8975,
+  "final_available_cash": 994.8975,
   "final_equity": 994.8975,
   "ending_shares": 0,
   "total_return": -0.00510250000000001,
@@ -164,6 +198,7 @@ Assumption: Synthetic tutorial prices; not historical market data.
 | Metric | Meaning |
 |---|---|
 | `final_equity` | Cash plus open holdings marked at the last close |
+| `final_available_cash` | Cash usable for a new order at the final point, after any settlement holds |
 | `total_return` | Fraction of initial cash: `-0.0051` is −0.51%, `0.05` is +5% |
 | `max_drawdown` | Worst fall from a previous equity peak: `-0.1` is −10% |
 | `realized_net_pnl` / `unrealized_net_pnl` | Profit after costs on closed trades / on the position still open |

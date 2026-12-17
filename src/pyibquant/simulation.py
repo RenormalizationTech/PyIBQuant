@@ -20,9 +20,11 @@ from types import MappingProxyType
 from typing import Any, Literal, Protocol
 from zoneinfo import ZoneInfo
 
+from ._offline_funding import Funding, FundingMode, Product, funding_settings
 from .bars import Bar
 from .dataset import BarDataset
 from .strategy import CompletedBarStrategy
+from .trading.funding import SettlementPolicy
 
 _SPANS = {'30s': 30, '1min': 60, '5min': 300, '15min': 900, '30min': 1800,
           '1h': 3600, '2h': 7200, '4h': 14400, '1d': 86400}
@@ -177,6 +179,11 @@ class Position:
 class Portfolio:
     cash: float
     positions: Mapping[str, Position]
+    _available_cash: float | None = None
+
+    @property
+    def available_cash(self) -> float:
+        return self.cash if self._available_cash is None else self._available_cash
 
     @property
     def equity(self) -> float:
@@ -257,6 +264,11 @@ class EquityPoint:
     period_return: float
     drawdown: float
     positions: Mapping[str, Position]
+    _available_cash: float | None = None
+
+    @property
+    def available_cash(self) -> float:
+        return self.cash if self._available_cash is None else self._available_cash
 
 
 @dataclass(frozen=True)
@@ -272,6 +284,7 @@ class SimulationResult:
 
     def metrics(self) -> dict[str, float | int]:
         return dict(final_cash=self.portfolio.cash, final_equity=self.portfolio.equity,
+                    final_available_cash=self.portfolio.available_cash,
                     total_return=self.portfolio.equity / self.initial_cash - 1,
                     max_drawdown=min(p.drawdown for p in self.equity_curve),
                     realized_net_pnl=self.portfolio.realized_pnl,
@@ -290,8 +303,10 @@ class SimulationResult:
             provenance=json.loads(self._provenance_json), metrics=self.metrics(),
             warnings=self.warnings, orders=[asdict(o) for o in self.orders],
             fills=[asdict(f) for f in self.fills],
-            portfolio=dict(cash=self.portfolio.cash, positions=positions(self.portfolio.positions)),
+            portfolio=dict(cash=self.portfolio.cash, available_cash=self.portfolio.available_cash,
+                           positions=positions(self.portfolio.positions)),
             equity_curve=[dict(timestamp=p.timestamp, phase=p.phase, cash=p.cash, equity=p.equity,
+                               available_cash=p.available_cash,
                                period_return=p.period_return, drawdown=p.drawdown,
                                positions=positions(p.positions)) for p in self.equity_curve],
         )
@@ -396,17 +411,20 @@ def _validate(key: str, feed: Feed) -> Instrument:
 def simulate(
     feeds: Mapping[str, Feed], strategy: Strategy, *, initial_cash: float = 10000,
     execution: ExecutionModel | None = None, strategy_settings: Mapping[str, Any] | None = None,
+    funding_mode: FundingMode = 'immediate', settlement_policy: SettlementPolicy | None = None,
 ) -> SimulationResult:
     """Run deterministic close decisions / next-eligible-open market execution.
 
     Feeds share USD cash. Long-only whole quantities; no borrowing, reservation,
-    shorts, partial fills, settlement or lifecycle processing. Unfilled orders are
-    canceled at the end. Stale closes are retained with explicit ages/mark times;
+    shorts, partial fills or lifecycle processing. Cash mode delays availability
+    of sale proceeds until settlement. Unfilled orders are canceled at the end.
+    Stale closes are retained with explicit ages/mark times;
     only an instrument's actual supplied open can fill its orders. No forced exit.
     Input/calendar assertions and model/strategy settings are retained in results.
     User code and external signals remain responsible for their own lookahead.
     """
     initial_cash = _number(initial_cash, 'initial_cash', positive=True)
+    funding = Funding(initial_cash, funding_mode, settlement_policy)
     feeds = dict(feeds)
     if not feeds or any(not isinstance(key, str) or not key for key in feeds):
         raise ValueError('Supply nonempty named feeds')
@@ -415,10 +433,20 @@ def simulate(
     kinds = {feed.dataset.metadata()['timestamp_kind'] for feed in feeds.values()}
     if len(kinds) != 1:
         raise ValueError('Daily/intraday mixing requires an explicit session-time model')
+    daily = kinds == {'date'}
     identities = [(i.asset_type, i.instrument_id if i.instrument_id is not None else i.symbol)
                   for i in instruments.values()]
     if len(set(identities)) != len(identities):
         raise ValueError('Supply each instrument once; aliases cannot create separate positions')
+    if funding.policy is not None:
+        for key, instrument in instruments.items():
+            bars = feeds[key].dataset.snapshot()
+            first, last = bars[0].timestamp, bars[-1].timestamp
+            asset_type: Product = 'STK' if instrument.asset_type == 'equity' else 'OPT'
+            last_event = None if daily else _instant(last) + timedelta(
+                seconds=_SPANS[instrument.interval])
+            funding.check_calendar(first, last, currency=instrument.currency,
+                                   asset_type=asset_type, last_event=last_event)
     model = execution if execution is not None else NextOpen()
     settings = dict(strategy_settings or {})
     history_limit = None
@@ -435,6 +463,7 @@ def simulate(
         supported_orders='market; full fills or defer; long-only whole quantities',
         equity_sampling='completed closes before opens, then opens after executions',
         cost_basis='weighted average including entry fees',
+        **funding_settings(funding_mode, funding.policy),
         inputs={key: dict(fingerprint=feed.dataset.fingerprint(), metadata=feed.dataset.metadata(),
                           finalized_through=feed.finalized_through,
                           expected_starts=feed.expected_starts) for key, feed in feeds.items()},
@@ -455,7 +484,6 @@ def simulate(
                 >= instrument.expiry:
             raise ValueError('Simulation horizon crosses option expiry; lifecycle model required')
     positions = {key: Position(multiplier=i.multiplier) for key, i in instruments.items()}
-    cash = initial_cash
     orders: dict[int, Order] = {}
     fills: list[Fill] = []
     curve: list[EquityPoint] = []
@@ -465,7 +493,8 @@ def simulate(
     now = times[0]
 
     def portfolio() -> Portfolio:
-        return Portfolio(cash, MappingProxyType(dict(positions)))
+        return Portfolio(funding.cash, MappingProxyType(dict(positions)),
+                         _available_cash=funding.available_cash if funding.policy else None)
 
     def submit(key: str, side: Side, quantity: int, order_type: str, tag: str | None) -> int:
         if not active:
@@ -501,8 +530,8 @@ def simulate(
         equity = snapshot.equity
         peak = max(peak, equity)
         change = _finite(equity / previous_equity - 1) if previous_equity else 0.0
-        curve.append(EquityPoint(now, phase, cash, equity, change, equity / peak - 1,
-                                 snapshot.positions))
+        curve.append(EquityPoint(now, phase, snapshot.cash, equity, change, equity / peak - 1,
+                                 snapshot.positions, _available_cash=snapshot._available_cash))
         previous_equity = equity
 
     for now in times:
@@ -512,6 +541,8 @@ def simulate(
             available[key] = now
             positions[key] = replace(positions[key], mark=bar.close, marked_at=now)
         if completed:
+            # A daily close stamped at synthetic midnight belongs to the preceding bar date.
+            funding.advance((now - timedelta(days=1)).date() if daily else now)
             record('close')
             views = {key: DataView(tuple(history[key]), stamp,
                                    now - stamp if stamp is not None else None)
@@ -537,6 +568,8 @@ def simulate(
             finally:
                 active = False
         opening = {key: OpenEvent(now, bar.open) for key, bar in opens.get(now, [])}
+        if opening:
+            funding.advance(now.date() if daily else now)
         for key, event in opening.items():
             positions[key] = replace(positions[key], mark=event.price, marked_at=now)
         for order_id, order in list(orders.items()):
@@ -553,10 +586,13 @@ def simulate(
             notional = _finite(order.quantity * position.multiplier * price)
             if notional <= 0:
                 raise ValueError('Execution notional underflowed')
-            next_cash = _finite(cash + (notional if order.side == 'sell' else -notional) - fee)
-            reason = ('insufficient_position' if order.side == 'sell'
-                      and order.quantity > position.quantity else
-                      'insufficient_cash' if next_cash < 0 else None)
+            reason = None
+            if order.side == 'sell' and order.quantity > position.quantity:
+                reason = 'insufficient_position'
+            elif not funding.fill(order.side, notional, fee,
+                                  asset_type='STK' if instruments[key].asset_type == 'equity'
+                                  else 'OPT'):
+                reason = 'insufficient_cash'
             if reason:
                 orders[order_id] = replace(order, status='rejected', updated_at=now, reason=reason)
                 continue
@@ -572,14 +608,14 @@ def simulate(
                 realized = _finite(notional - fee - allocated)
                 basis = _finite(position.cost_basis - allocated) if quantity else 0.0
                 average = position.average_price if quantity else 0.0
-            cash = next_cash
             positions[key] = replace(position, quantity=quantity, average_price=average,
                                      cost_basis=basis,
                                      realized_pnl=_finite(position.realized_pnl + realized))
             fills.append(Fill(order_id, key, now, order.side, order.quantity, price, fee,
                               _finite(order.quantity * position.multiplier
                                       * (price - event.price)
-                                      * (1 if order.side == 'buy' else -1)), realized, cash))
+                                      * (1 if order.side == 'buy' else -1)),
+                              realized, funding.cash))
             orders[order_id] = replace(order, status='filled', updated_at=now)
         if opening:
             record('open')
@@ -592,7 +628,7 @@ def simulate(
         'by NextOpen. Custom execution assumptions are user supplied.',
         'Calendar coverage is only checked for feeds with expected_starts; stale marks remain '
         'valued at their last observed price. Finality is asserted by the caller.',
-        'Long-only USD cash ledger; no margin, FX, dividends, interest, settlement, taxes, '
+        'Long-only USD cash ledger; no margin, FX, dividends, interest, taxes, '
         'adjusted option deliverables or exercise/assignment. No forced final exit.',
         'Equities use split-adjusted prices/quantities; nominal corporate actions are not rebuilt.',
         'Engine histories exclude future bars; user strategy code and external inputs '

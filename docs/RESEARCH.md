@@ -106,7 +106,8 @@ Import: `from pyibquant.backtest import backtest_equity`.
 
 ```text
 backtest_equity(dataset, signals, *, finalized_through, initial_cash=10000,
-                shares=1, commission=0, slippage_bps=0, expected_dates=None)
+                shares=1, commission=0, slippage_bps=0, expected_dates=None,
+                funding_mode="immediate", settlement_policy=None)
 ```
 
 | Argument | Meaning |
@@ -119,6 +120,7 @@ backtest_equity(dataset, signals, *, finalized_through, initial_cash=10000,
 | `commission: float` | Nonnegative flat cash fee **per fill**, not per share. |
 | `slippage_bps: float` | Nonnegative adverse basis points, below 10000; 10 bps = 0.1%. Buys increase/sells decrease the next open. |
 | `expected_dates: Iterable[date] \| None` | Optional independent calendar of all expected dates; mismatch raises ValueError. Omission leaves coverage unverified. |
+| `funding_mode`, `settlement_policy` | Shared [offline funding settings](#offline-funding). Cash mode requires USD. |
 
 Signal i first acts at supplied open i+1. An unchanged target does nothing;
 insufficient cash rejects the order and later targets may retry. No borrowing,
@@ -147,7 +149,8 @@ Import: `from pyibquant.option_backtest import backtest_option`.
 ```text
 backtest_option(dataset, signals, *, fill_model, finalized_through,
                 initial_cash=10000, contracts=1, commission_per_contract=0,
-                slippage_bps=0, expected_times=None)
+                slippage_bps=0, expected_times=None,
+                funding_mode="immediate", settlement_policy=None)
 ```
 
 | Argument | Meaning |
@@ -161,6 +164,7 @@ backtest_option(dataset, signals, *, fill_model, finalized_through,
 | `commission_per_contract` | Nonnegative USD fee per contract per side (entry and exit separately). |
 | `slippage_bps` | Adverse basis points on premium, nonnegative and below 10000. |
 | `expected_times` | Optional iterable of aware expected bar starts for a coverage audit. |
+| `funding_mode`, `settlement_policy` | Shared [offline funding settings](#offline-funding). |
 
 Accepts TRADES/MIDPOINT as descriptive synthetic sources. BID/ASK require a
 separate spread model and are rejected. No shorts, scaling, forced final sale,
@@ -207,6 +211,41 @@ are not a closed trade. Rejections retain attempted side/time and reason. Equity
 curve points contain time, cash, position/mark, equity, period return and drawdown.
 A return of `0.02` is 2%; a drawdown of `-0.1` is a 10% loss from the running peak.
 
+## Offline funding
+
+| `funding_mode` | When can the strategy reuse sale proceeds? |
+|---|---|
+| `"immediate"` (default) | At the fill. |
+| `"cash"` | At the first event on or after settlement. Supports USD equities and options. |
+
+All three engines charge commissions once at the fill. Purchases require
+available cash for both price and commission. Cash mode holds gross proceeds
+and deducts the sale fee immediately. If the fee exceeds settled funds,
+available cash stays at zero until proceeds cover the shortfall. A sale
+can still execute if total cash remains nonnegative. Unsupported modes,
+including `"margin"`, raise `ValueError`.
+
+The default cash policy uses one eligible business day and a conservative
+US calendar for 2026–2027. Intraday timestamps use New York time. Daily bars
+retain their trading date even when the simulator labels the close at the
+next UTC midnight. Feeds share available cash in order of submission.
+
+Before running, cash mode checks that the policy covers input dates and
+settlement of a possible sale at each feed's last open. For other dates,
+pass a versioned `SettlementPolicy` from `pyibquant.trading.funding` as
+`settlement_policy` with appropriate bounds, closures and lags. Immediate
+mode rejects a policy. Settlement coverage is independent of bar coverage
+and finality.
+
+`cash`, `cash_after` and `final_cash` values include unsettled sale
+proceeds and fee debits. Equity includes total cash and marked positions.
+Use `available_cash` on the portfolio or any equity curve point to check
+funds for new orders. All three metrics dictionaries include
+`final_available_cash`. The fixed-size engines include `available_cash` in
+curve JSON only in cash mode. The simulator includes it in both modes.
+The mode and full active policy appear under `execution`
+for the fixed-size engines and `provenance` for `simulate()`.
+
 ## General strategy simulator
 
 Import from `pyibquant.simulation`. Use it for multiple feeds sharing cash,
@@ -247,12 +286,18 @@ to instrument; only updates on that feed trigger the target callback. The adapte
 cancels its own pending instrument orders before recalculating the quantity delta.
 Its `on_bar(context)` implements the strategy protocol.
 
-### `simulate(feeds, strategy, *, initial_cash=10000, execution=None, strategy_settings=None)`
+### `simulate(feeds, strategy, ...)`
+
+```text
+simulate(feeds, strategy, *, initial_cash=10000, execution=None, strategy_settings=None,
+         funding_mode="immediate", settlement_policy=None)
+```
 
 Returns `SimulationResult`. `feeds` is a nonempty mapping of unique labels to
 `Feed`s. `strategy` implements `on_bar(context)`. `initial_cash` is positive USD;
 `execution=None` means `NextOpen()`. `strategy_settings` is a JSON-serializable
 mapping recorded as provenance; it does not configure your callback automatically.
+See [offline funding](#offline-funding) for the cash mode and settlement policy.
 
 ```python
 from datetime import date
@@ -286,7 +331,7 @@ cancel at the end; filled positions remain marked, without forced exit.
 | `updated` | Tuple of feed keys whose completed bars became available now. |
 | `data` | Mapping of feed key to `DataView`. `.bars` is completed history; `.latest` is last Bar or None; `.available_at` and `.age` expose staleness. |
 | `instruments` | Mapping of keys to resolved `Instrument`: key, symbol, asset_type, currency, multiplier, interval, data_type, instrument_id, optional expiry. |
-| `portfolio` | Current cash and positions by key. See properties below. |
+| `portfolio` | Total cash, available cash and positions by key. |
 | `orders`, `fills` | Immutable order/fill history available so far. |
 
 `context.submit(instrument, side, quantity, *, order_type="market", tag=None) -> int`:

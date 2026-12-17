@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add optional delayed cash settlement to offline equity, option and multi-feed
+  simulations. Immediate reuse remains the default. Paper funding limits are unchanged.
+  Results record the funding mode and settlement policy. Check `available_cash`
+  on portfolios and curve points or `final_available_cash` in metrics.
+- Add a read-only two-session paper settlement check and offline coverage for
+  restoring an overnight holding with delayed fees.
 - Import and export CSV files for individual bar datasets and named collections.
   Optional JSON metadata files preserve provenance and let you verify that the
   CSV and its metadata still match.

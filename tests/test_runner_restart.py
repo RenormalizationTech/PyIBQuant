@@ -38,7 +38,10 @@ def test_restore_is_paused_preserves_configuration_and_requires_explicit_resume(
         b._adapter.cancel_order.assert_not_called()
 
 
-def test_filled_holdings_survive_restart_without_adoption_or_an_automatic_order(broker):
+@pytest.mark.parametrize("overnight", [False, True])
+def test_filled_holdings_survive_restart_without_adoption_or_an_automatic_order(broker, overnight):
+    from test_runner_sessions import next_feed
+
     runner = running(broker, feed(), dry=False)
     broker.submit_limit("AAPL", "BUY", 1, 100, tag=runner.run_id)
     broker._record(
@@ -70,9 +73,20 @@ def test_filled_holdings_survive_restart_without_adoption_or_an_automatic_order(
             drain(b)
 
         adapter.refresh = refresh
-        b._record("pnl", dict(daily="0"), T.isoformat())
+        series, at = next_feed() if overnight else (feed(), T)
+        b._record("pnl", dict(daily="-3" if overnight else "0"), at.isoformat())
         b._record("pnl_validated", dict(request_id=None))
-        restored.resume(feed(), at=T)
+        if overnight:
+            with pytest.raises(BrokerError, match="trading date"):
+                restored.resume(series, at=at)
+            with pytest.raises(BrokerError, match="Confirm all recorded fees"):
+                restored.resume(series, at=at, new_session=True)
+            b._record("fee", dict(exec_id="owned-buy", commission=".35", fee_currency="USD"))
+            b.refresh_pnl = Mock(side_effect=lambda **kwargs: b.snapshot())
+            b._record("pnl", dict(daily="-3"), at.isoformat())
+            b._record("pnl_validated", dict(request_id=None))
+        restored.resume(series, at=at, new_session=overnight)
+        assert restored._pnl_baseline == (-3 if overnight else 0)
         assert restored._orders == 1 and dict(b.strategy_ledger(run_id).positions)[100] == 1
         adapter.send_order.assert_not_called()
         restored.stop()

@@ -169,6 +169,33 @@ Order methods and runner checks have stronger ownership/funding prerequisites.
 Read [paper API](PAPER_TRADING.md) and [recovery procedures](WORKFLOWS.md) before
 intentionally using `--execute`. Preserve the exact run/check ID for recovery.
 
+## Paper cash release
+
+Use an existing paper journal and stop other clients sharing its client ID.
+Capture the baseline on the sale date after the day's last fill, once all
+commissions are confirmed. Run the second command on the settlement date
+before trading again. Use a fresh directory for each pair.
+
+```sh
+python tests/live_settlement_check.py charts/paper/settlement-check/before.json
+python tests/live_settlement_check.py charts/paper/settlement-check/released.json \
+  --before charts/paper/settlement-check/before.json
+```
+
+Both commands reconcile a temporary journal copy through a read-only
+connection. They use `examples/paper_aapl.json` by default. To select another
+profile, pass the same `--profile PATH` both times. Keep the JSON private.
+
+The second check requires the same journal, fills, fees and policy. It checks
+each due date, zero remaining holds, an increase in the local ceiling equal
+to the held gross proceeds, and the lowest applicable fresh cash limit.
+Commissions were deducted at the fill. Other broker limits can still
+restrict how much of the released cash is available.
+
+Separately match trade dates, proceeds and commissions to the paper statement.
+Account-wide balances can include activity from other journals. Investigate
+differences and record the explanation before marking broker settlement verified.
+
 ## Troubleshooting
 
 | Symptom | First things to inspect |

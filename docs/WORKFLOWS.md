@@ -140,6 +140,23 @@ requires fresh reconciliation and risk evidence and skips paused candles.
 A later trading date additionally requires `--new-session --execute`; review the
 new daily baseline and retained lifetime order budget first.
 
+### Overnight paper acceptance check
+
+Complete any [pending cash-release comparison](MANUAL_TESTING.md#paper-cash-release)
+before starting another run. Use a dedicated paper profile and keep a private
+log in the ignored `charts/paper/` directory.
+
+| Checkpoint | Evidence to retain |
+|---|---|
+| Before restart | One strategy-owned share, its contract and fill, confirmed fee, run ID, last processed candle, daily P&L and consumed order count. Stop the runner and confirm no working orders. |
+| After restarting TWS | Reconnect to the same paper account. Run the [read-only inspection](#restart-recovery). Match position and execution identities, verify the runner stays paused and check for missing, foreign or duplicate orders. |
+| Next regular session | Check fresh marks, P&L and the remaining budget, including capacity for an exit. Resume with the same run ID and `--execute --new-session`. Check that the daily baseline resets once, lifetime counts persist and no skipped candle triggers a trade. |
+| After exit | Reconcile the sale, commission, zero remaining shares, zero working orders and the new settlement obligation. Record any discrepancy before proceeding. |
+
+The resume command enables strategy orders. If the evidence disagrees, keep
+the run paused and investigate. A Python process restart alone does not
+exercise the TWS restart checkpoint.
+
 ### Reconnect after a disconnect
 
 Stop the old runner and close its broker before opening a replacement session.

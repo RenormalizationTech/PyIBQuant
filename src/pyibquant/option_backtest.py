@@ -13,8 +13,10 @@ from tempfile import NamedTemporaryFile
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
+from ._offline_funding import Funding, FundingMode, format_backtest_curve, funding_settings
 from .backtest import _finite, _json_date
 from .dataset import BarDataset
+from .trading.funding import SettlementPolicy
 
 
 @dataclass(frozen=True)
@@ -58,6 +60,11 @@ class OptionEquityPoint:
     equity: float
     period_return: float
     drawdown: float
+    _available_cash: float | None = None
+
+    @property
+    def available_cash(self) -> float:
+        return self.cash if self._available_cash is None else self._available_cash
 
 
 @dataclass(frozen=True)
@@ -81,6 +88,8 @@ class OptionBacktestResult:
     equity_curve: tuple[OptionEquityPoint, ...]
     warnings: tuple[str, ...]
     _input_metadata_json: str
+    funding_mode: FundingMode = 'immediate'
+    settlement_policy: SettlementPolicy | None = None
 
     def metrics(self) -> dict[str, Any]:
         """Cash-valued premium P&L, with open positions marked at the last close."""
@@ -90,6 +99,7 @@ class OptionBacktestResult:
                               - entry.commission) if entry is not None else 0.0)
         return dict(
             initial_cash=self.initial_cash, final_cash=last.cash,
+            final_available_cash=last.available_cash,
             final_equity=last.equity, ending_contracts=last.contracts,
             total_return=last.equity / self.initial_cash - 1,
             max_drawdown=min(point.drawdown for point in self.equity_curve),
@@ -105,6 +115,7 @@ class OptionBacktestResult:
     def to_dict(self) -> dict[str, Any]:
         result = asdict(self)
         result.pop('_input_metadata_json')
+        format_backtest_curve(result)
         result['schema_version'] = 1
         result['input_metadata'] = json.loads(self._input_metadata_json)
         result['metrics'] = self.metrics()
@@ -115,8 +126,9 @@ class OptionBacktestResult:
             commission='per_contract_per_side', cash_borrowing=False, shorting=False,
             final_position='marked_at_last_close', calendar_checked=self.calendar_times is not None,
             bid_ask_spread=False, liquidity_constraints=False, partial_fills=False,
-            expiry_exercise_assignment=False, settlement_constraints=False,
+            expiry_exercise_assignment=False, settlement_constraints=self.funding_mode == 'cash',
             interest=False, taxes=False,
+            **funding_settings(self.funding_mode, self.settlement_policy),
         )
         return json.loads(json.dumps(result, default=_json_date, allow_nan=False))
 
@@ -145,6 +157,7 @@ def backtest_option(
     finalized_through: datetime, initial_cash: float = 10_000, contracts: int = 1,
     commission_per_contract: float = 0, slippage_bps: float = 0,
     expected_times: Iterable[datetime] | None = None,
+    funding_mode: FundingMode = 'immediate', settlement_policy: SettlementPolicy | None = None,
 ) -> OptionBacktestResult:
     """Simulate one option long/flat using explicit synthetic next-open fills.
 
@@ -155,6 +168,7 @@ def backtest_option(
     subsequent targets retry. TRADES and MIDPOINT are descriptive input sources,
     neither establishes an executable price. BID/ASK require a separate spread
     model and are deliberately unsupported by this single-source model.
+    In cash mode, sale proceeds become available on the policy's settlement date.
 
     Requires a complete bounded USD option dataset, positive consistent intraday
     OHLC, exact identity/multiplier and bars strictly before the expiry date in
@@ -183,6 +197,7 @@ def backtest_option(
             raise ValueError(f'{name} must be finite and nonnegative')
     if initial_cash == 0 or slippage_bps >= 10_000:
         raise ValueError('initial_cash must be positive and slippage_bps below 10000')
+    funding = Funding(float(initial_cash), funding_mode, settlement_policy)
     metadata = dataset.metadata()
     multiplier = metadata.get('multiplier')
     identity = metadata.get('option')
@@ -232,6 +247,7 @@ def backtest_option(
             raise ValueError('Backtest requires positive consistent OHLC and nonnegative '
                              'volume when available')
         stamps.append(stamp)
+    funding.check_calendar(stamps[0], stamps[-1], currency=metadata['currency'], asset_type='OPT')
     targets = tuple(signals)
     if len(targets) != len(bars) or any(type(value) is not bool for value in targets):
         raise ValueError('Supply exactly one boolean target signal per input bar')
@@ -252,12 +268,12 @@ def backtest_option(
         'assignment and expiry settlement are not modeled. Expiry-day inputs are rejected.',
         'Final positions are marked at the last source close without exit costs or forced sale.',
         'Bar finality is asserted by the caller, not established by provider download completion.',
-        'Interest, taxes, settlement restrictions and account-specific broker rules are excluded.',
+        'Interest, taxes and account-specific broker rules are excluded.',
     ]
     if calendar is None:
         warnings.append('Calendar coverage is unverified; the next supplied bar may follow a gap.')
-    cash, held = float(initial_cash), 0
-    peak, previous_equity = cash, cash
+    held = 0
+    peak = previous_equity = float(initial_cash)
     units = _finite(contracts * float(multiplier))
     commission = _finite(contracts * float(commission_per_contract))
     fills: list[OptionFill] = []
@@ -266,20 +282,19 @@ def backtest_option(
     curve: list[OptionEquityPoint] = []
     entry: OptionFill | None = None
     for index, (stamp, bar) in enumerate(zip(stamps, bars, strict=True)):
+        funding.advance(stamp)
         if index and targets[index - 1] != bool(held):
             side: Literal['buy', 'sell'] = 'sell' if held else 'buy'
             price = _finite(bar.open * (1 + (1 if side == 'buy' else -1) * slippage_bps / 10000))
             notional = _finite(units * price)
             if price <= 0 or notional <= 0:
                 raise ValueError('Fill price or notional underflowed; inspect prices and costs')
-            next_cash = _finite(cash + (notional if side == 'sell' else -notional) - commission)
-            if next_cash < 0:
+            if not funding.fill(side, notional, commission, asset_type='OPT'):
                 rejections.append(OptionRejection(stamps[index - 1], stamp, side,
                                                    'insufficient_cash'))
             else:
-                cash = next_cash
                 fill = OptionFill(stamps[index - 1], stamp, side, contracts, price, commission,
-                                  _finite(units * abs(price - bar.open)), cash)
+                                  _finite(units * abs(price - bar.open)), funding.cash)
                 fills.append(fill)
                 if side == 'buy':
                     held, entry = contracts, fill
@@ -291,11 +306,13 @@ def backtest_option(
                                               entry.price, price, entry.commission + commission,
                                               pnl, _finite(pnl / cost)))
                     held, entry = 0, None
-        equity = _finite(cash + _finite(held * float(multiplier) * bar.close))
+        equity = _finite(funding.cash + _finite(held * float(multiplier) * bar.close))
         peak = max(peak, equity)
         change = _finite(equity / previous_equity - 1) if previous_equity else 0.0
-        curve.append(OptionEquityPoint(stamp, cash, held, bar.close, equity,
-                                       change, equity / peak - 1))
+        curve.append(OptionEquityPoint(
+            stamp, funding.cash, held, bar.close, equity, change, equity / peak - 1,
+            _available_cash=funding.available_cash if funding.policy else None,
+        ))
         previous_equity = equity
     return OptionBacktestResult(
         metadata['symbol'], metadata['instrument_id'], metadata['currency'], float(multiplier),
@@ -303,4 +320,5 @@ def backtest_option(
         float(slippage_bps), finalized_through, calendar, dataset.fingerprint(), targets,
         tuple(fills), tuple(trades), tuple(rejections), tuple(curve), tuple(warnings),
         json.dumps(metadata, sort_keys=True, allow_nan=False),
+        funding_mode, funding.policy,
     )
