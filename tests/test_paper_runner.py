@@ -13,18 +13,18 @@ from pyibquant.trading.runner import EquityRunner, RunnerConfig
 T = datetime(2026, 10, 19, 14, 0, tzinfo=UTC)
 
 
-def feed():
+def feed(start=T):
     series = BarSeries("AAPL", "1min", live=True)
     series.instrument_id = 100
     series.connection_state = "subscribed"
     for minute in (-2, -1, 0):
         price = 100 + minute
-        series.update(Bar(T + timedelta(minutes=minute), price, price, price, price, 1))
-    series.last_live_update = T
+        series.update(Bar(start + timedelta(minutes=minute), price, price, price, price, 1))
+    series.last_live_update = start
     series.sessions = [
         dict(
-            start=(T - timedelta(minutes=30)).timestamp(),
-            end=(T + timedelta(hours=6)).timestamp(),
+            start=(start - timedelta(minutes=30)).timestamp(),
+            end=(start + timedelta(hours=6)).timestamp(),
             regular=True,
         )
     ]
@@ -50,13 +50,13 @@ def advance(series, at=T + timedelta(minutes=1, seconds=1)):
     return at
 
 
-def running(broker, series, *, dry=True):
-    broker._record("pnl", dict(daily="0", unrealized="0", realized="0"), T.isoformat())
+def running(broker, series, *, dry=True, start=T):
+    broker._record("pnl", dict(daily="0", unrealized="0", realized="0"), start.isoformat())
     broker._record("pnl_validated", dict(request_id=None))
     broker.refresh_pnl = Mock(side_effect=lambda **kwargs: broker.snapshot())
     broker.refresh_risk = Mock(side_effect=lambda: broker.refresh_pnl())
     runner = EquityRunner(broker, RunnerConfig("AAPL", window=2, dry_run=dry))
-    runner.start(series, at=T)
+    runner.start(series, at=start)
     return runner
 
 

@@ -107,3 +107,67 @@ def test_resume_skips_candle_completed_while_reconciliation_blocks(broker, monke
     restored.step(series, quote(later), at=later)
     broker.submit_limit.assert_not_called()
     restored.stop()
+
+
+@pytest.mark.parametrize("dry", [True, False])
+@pytest.mark.parametrize("day,decision,allowed", [
+    (25, "09:29", False),
+    (25, "09:30", False),  # The completed candle began in premarket.
+    (25, "09:31", True),
+    (25, "15:59", True),
+    (25, "16:00", False),
+    (25, "17:00", False),
+    (26, "10:00", False),  # Holiday, no regular session.
+    (27, "12:59", True),
+    (27, "13:00", False),
+    (27, "13:01", False),
+    (28, "10:00", False),  # Weekend.
+])
+def test_regular_session_boundaries(broker, dry, day, decision, allowed):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    def stamp(day, clock):
+        return datetime.fromisoformat(f"2026-11-{day}T{clock}").replace(
+            tzinfo=ZoneInfo("America/New_York")
+        )
+
+    at = stamp(day, decision)
+    start = at - timedelta(minutes=1)
+    series = feed(start)
+    series.sessions = [
+        dict(start=stamp(d, "09:30").timestamp(), end=stamp(d, close).timestamp(), regular=True)
+        for d, close in [(25, "16:00"), (27, "13:00")]
+    ]
+    if day in (25, 27):
+        series.sessions.append(dict(start=stamp(day, "04:00").timestamp(),
+                                    end=stamp(day, "20:00").timestamp(), regular=False))
+    runner = running(broker, series, dry=dry, start=start)
+    broker.submit_limit = Mock(return_value=10)
+    series.update(Bar(at, 101, 101, 101, 101, 1))
+    series.last_live_update = at
+    broker._record("pnl", dict(daily="0"), at.isoformat())
+    runner.step(series, quote(at), at=at)
+    assert broker.submit_limit.call_count == int(allowed and not dry)
+    assert len(broker.journal.events(kinds={"signal"})) == int(allowed)
+    if allowed:
+        assert runner.status == "running"
+    else:
+        assert runner.status == "paused" and "regular session" in runner.reason
+        assert runner._intent_count() == 0
+    broker._adapter.send_order.assert_not_called()
+
+
+def test_submission_recheck_blocks_close_even_with_fresh_quote(broker, monkeypatch):
+    series = feed()
+    runner = running(broker, series, dry=False)
+    end = T + timedelta(seconds=1)
+    series.sessions[0]["end"] = end.timestamp()
+    check = runner._order_check(series, quote(T), 0, None)
+    clock = Mock()
+    clock.now.return_value = end
+    monkeypatch.setattr("pyibquant.trading.runner.datetime", clock)
+    with pytest.raises(BrokerError, match="Regular session ended"):
+        check(series.instrument_id)
+    assert runner._intent_count() == 0
+    broker._adapter.send_order.assert_not_called()

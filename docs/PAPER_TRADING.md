@@ -9,11 +9,25 @@ execution supports selected USD equities and one long option; real-money trading
 is outside this API. A returned order ID is not a fill, a cancellation request
 is not confirmation, and stopping a runner does not liquidate holdings.
 
+- [Trading hours](#trading-hours)
 - [Connect and inspect an account](#connect-and-inspect-an-account)
 - [Experimental order methods](#experimental-order-methods)
 - [Runner configuration and lifecycle](#runner-configuration-and-lifecycle)
 - [Profiles and preflight](#profiles-and-preflight)
 - [Settlement policy](#settlement-policy)
+
+## Trading hours
+
+The paper runner requires a provider-confirmed regular session for both the
+completed candle and the decision. It checks session status again before
+submission. The IBKR adapter sets `outsideRth=False` on DAY limit orders.
+Holding a position overnight does not enable overnight execution.
+
+For data including premarket and after-hours bars, use
+`market.bars("AAPL", interval="5min", duration="2 D", regular_hours=False)`
+or `python -m pyibquant chart AAPL --interval 5min --duration "2 D" --extended-hours`.
+These settings affect market data only. Coverage depends on IBKR permissions
+and the instrument.
 
 ## Connect and inspect an account
 
