@@ -40,7 +40,7 @@ live one-minute underlying bars. Process restore is paused and retains identity,
 order budgets and limits. Later-date resume requires explicit session handling.
 Custom callbacks use `CompletedBarStrategy`. Supply the same version, settings
 and initial state when restoring. Share a journal across runners to enforce
-common order budgets and stops. Recovery reconnects into a paused state.
+common order budgets and stops. Recovery leaves execution paused.
 
 ## Preserve these boundaries
 
@@ -72,70 +72,64 @@ common order budgets and stops. Recovery reconnects into a paused state.
 
 ## Open work
 
-The version numbers and validation periods below are planning targets.
-Prioritize paper-account reliability. Portfolio research can proceed
-in parallel on frozen datasets.
+### Strategy research on 0.1.0
 
-Offline research defaults to `funding_mode="immediate"` for compatibility.
-Use `"cash"` for calendar-based delays. Neither mode permits borrowing.
-Paper execution keeps the journal policy and fresh broker limits. Defer
-immediate reuse in paper accounts until eligibility can be verified. A full
-margin model would also need financing costs, maintenance and liquidation rules.
+Start with standalone studies. Record bugs and workflow friction as they
+arise, fix correctness issues promptly and move shared helpers into the
+library when multiple strategies need them. Let accumulated improvements
+and user feedback determine the scope and timing of 0.2.0.
 
-### 0.1 — Release checks
+1. Compare equal weights with momentum-based weights on a frozen set of
+   daily ETF bars. Use the same monthly rebalance dates, benchmark, costs
+   and funding assumptions. Report price returns excluding dividends.
+   Start with the [portfolio example](../examples/portfolio_rebalance.py)
+   and independently verify holdings, cash, costs and benchmark returns.
+2. Compare momentum and mean reversion. Save input fingerprints, settings
+   the trial count and all training scores. Freeze the selection before
+   opening the holdout.
+3. Extend the [holdout example](../examples/compare_holdout.py) into a
+   walk-forward tutorial. Use rolling or expanding training windows and
+   non-overlapping tests. Preserve provenance and calendar checks when
+   slicing dates. Reset cash and positions for each test. Allow
+   indicator warm-up without orders or performance attribution. Verify
+   that future data cannot change earlier selections. Keep parameter
+   search in user code and defer a dedicated API until examples need it.
+4. Test sensitivity to fees, slippage and risk limits on training data.
+   Label any post-holdout analysis as exploratory. For promising
+   strategies, [compare simulation and paper fills](../docs/COMPARISON.md).
+   Set tolerances in advance, evaluate cost estimates on later fills and
+   flag missing prices or fees.
 
-- Review public history, author identities and hosted artifacts. Check the
-  [release notes](../CHANGELOG.md#010), examples and [upgrade policy](../docs/COMPATIBILITY.md).
-- Build and inspect both packages with [the build check](../tests/build_check.py).
-  Verify fresh macOS and Linux installs using the offline quickstart and CSV
-  round trip. Keep routine CI on Python 3.11 and 3.14.
-- Keep the statement reconciliation and supporting account records private.
+Offline research defaults to `funding_mode="immediate"`. For delayed
+settlement, use [cash mode](../docs/RESEARCH.md#offline-funding) with a
+policy covering all trades and settlements. Outside the default 2026–2027
+calendar, supply a policy with the closures and settlement lags in
+effect for the study period. Neither mode permits borrowing.
 
-### 0.2 — Multi-day reliability and portfolio research
+### Paper trading safeguards
 
-- Verify a fill during a paper disconnect. Reconnect automatically,
-  reconcile the original order and keep execution paused until explicit resume.
-- Exercise the [rebalance check](../examples/paper_rebalance_check.py) with
-  a preexisting test holding. Verify the sale and resulting cash and position
-  before the next purchase.
-- Keep regression coverage for opens, closes, early closes and holidays.
-  Review the settlement calendar before a trade or settlement falls outside
-  its current 2026–2027 bounds. Preserve the policy
-  version for existing journals.
-- Repeat [portfolio validation](../docs/RESEARCH.md#scheduled-portfolios)
-  on additional frozen datasets with different costs and rebalance dates.
+Offline studies can proceed independently. Keep paper orders opt-in and
+add regression tests for changes to broker behavior.
 
-**Milestone check.** Reconcile each session with no unexplained differences
-in orders, positions, cash or fees. Demonstrate that a restart cannot duplicate
-an order. Check a frozen historical portfolio against independently
-calculated holdings, cash, costs and benchmark returns.
+- **Before unattended runs**, implement and test automatic reconnection
+  after a fill during a disconnect. Reconcile the order without duplicating it and
+  stay paused until explicit resume. Reconcile positions, orders, cash
+  and fees after each session.
+- **Before automated portfolio rebalancing**, run the
+  [rebalance check](../examples/paper_rebalance_check.py) with an existing
+  holding. Verify the sale, cash and position before buying again.
+- **Before concurrent use**, test two strategies sharing a paper account
+  and journal for a full session. Define cash allocation and overlapping
+  symbol rules. Test simultaneous orders, insufficient funds, shared stops
+  and restarts. Attribute each fill to one run, enforce account limits and
+  prevent either strategy from canceling the other's orders.
+- Maintain tests for opens, closes, early closes and holidays. Review the
+  calendar before settlement dates exceed 2027. Preserve existing journal
+  policies and fresh broker limits. Defer immediate reuse of paper proceeds
+  until eligibility can be verified. A margin model would also need financing
+  costs, maintenance and liquidation rules.
 
-### 0.3 — Concurrent strategies and walk-forward evaluation
-
-- Coordinate strategies sharing one paper account and journal. Define how
-  to allocate cash and handle overlapping symbols. Test simultaneous orders,
-  insufficient funds, shared stops, restarts and ownership conflicts.
-- Extend the [holdout example](../examples/compare_holdout.py) into a
-  walk-forward tutorial using rolling or expanding training windows and
-  non-overlapping test periods. Save all training scores and freeze the
-  winner before each test. Reset cash and positions between tests and
-  report each period separately.
-- Add reusable date slicing that preserves dataset provenance and calendar
-  checks. Allow earlier bars to warm up indicators without generating orders
-  or contributing to performance. Keep parameter search in user code.
-  Defer a dedicated walk-forward API until multiple examples need it.
-- Use [simulation and paper comparisons](../docs/COMPARISON.md) to estimate
-  commissions and slippage from attributed fills. Set error tolerances before
-  evaluation, then report prediction errors on later fills and identify
-  observations with missing prices or fees.
-
-**Milestone check.** Run two paper strategies together for a full session.
-Attribute every strategy fill to one run, enforce account limits and verify that neither
-runner can cancel the other's orders. Reproduce the out-of-sample results
-from saved inputs and show that changing future data cannot alter earlier
-selections.
-
-### 0.4 — Local research and monitoring interface
+### Local research and monitoring interface
 
 - Extend the [dashboard](../docs/DASHBOARD.md) with portfolio totals, per-run
   execution history and side-by-side portfolio simulation and paper results.
@@ -148,7 +142,15 @@ a portfolio result back to its fills and datasets. Verify that invalid
 profiles are rejected and that the interface cannot modify a running strategy
 or transmit an order.
 
-### 1.0 — Stable public release
+### Release checks and path to 1.0
+
+Before each release, review public history, authorship, artifacts, release
+notes and the [upgrade policy](../docs/COMPATIBILITY.md). Run the
+[build check](../tests/build_check.py) and verify the offline quickstart
+and CSV round trip on clean macOS and Linux installs. Keep routine CI on
+Python 3.11 and 3.14. Keep broker statements and account records private.
+
+For 1.0, complete the following checks.
 
 - Verify compatibility with earlier releases using saved datasets, profiles,
   checkpoints and journals. Document migrations and deprecations.
@@ -161,7 +163,7 @@ least two strategies. Reconcile every session, review a redacted evidence
 summary and run the offline tutorials from clean macOS and Linux installs.
 Keep broker-dependent checks explicit and separate from offline CI.
 
-### Extended-hours paper trading — after 0.1, unscheduled
+### Extended-hours paper trading (unscheduled)
 
 [Extended-hours data](../docs/PAPER_TRADING.md#trading-hours) is already
 available. Keep regular-session execution as the default. Require separate
