@@ -12,7 +12,7 @@ It does not require an IBKR account or an API key in this package's interface.
 From this checkout, with your virtual environment active:
 
 ```sh
-python -m pip install -e '.[yahoo]'
+python -m pip install '.[yahoo]'
 python -m pyibquant chart AAPL --provider yahoo --interval 1d --duration '1 Y'
 ```
 

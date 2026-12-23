@@ -1,6 +1,6 @@
 # Compatibility and upgrades
 
-PyIBQuant is in development. Pin the package version or Git commit for each
+PyIBQuant 0.x is a pre-1.0 series. Pin the package version or Git commit for each
 study and paper run. Record the Python version, input fingerprints, strategy
 version, execution settings and settlement policy alongside the results.
 

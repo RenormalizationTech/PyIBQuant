@@ -12,18 +12,20 @@ git clone https://github.com/RenormalizationTech/PyIBQuant.git
 cd PyIBQuant
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e .
+python -m pip install .
 python -c 'from pyibquant import Bar; print("PyIBQuant import OK")'
 ```
 
-`-e` installs the local source in editable mode. The base package has no mandatory
-third-party dependencies. Install extras only for the features you want:
+The clone follows the default branch. To reproduce a published release,
+check out its tag before installing. The base package has no mandatory
+third-party dependencies. After changing
+checkouts, reinstall the package. Choose extras only as needed.
 
 | Command | Enables |
 |---|---|
-| `python -m pip install -e '.[pandas]'` | DataFrame exports |
-| `python -m pip install -e '.[cache]'` | Parquet historical query cache (PyArrow) |
-| `python -m pip install -e '.[yahoo]'` | Optional daily Yahoo chart preview |
+| `python -m pip install '.[pandas]'` | DataFrame exports |
+| `python -m pip install '.[cache]'` | Parquet historical query cache (PyArrow) |
+| `python -m pip install '.[yahoo]'` | Optional daily Yahoo chart preview |
 
 For research and backtesting, we recommend saving data to local JSON files
 with `BarDataset` or `BarDatasetCollection`. Use `load()` to reopen the same
@@ -124,7 +126,7 @@ it does not wait for a candle to finish.
 For real daily US stock/ETF prices without an IBKR account, TWS or the SDK:
 
 ```sh
-python -m pip install -e '.[yahoo]'
+python -m pip install '.[yahoo]'
 python -m pyibquant chart SPY --provider yahoo --interval 1d --duration '1 Y' --output charts/yahoo-spy.html
 ```
 

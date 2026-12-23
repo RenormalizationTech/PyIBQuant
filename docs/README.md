@@ -36,11 +36,12 @@ Market (connected) ──bars()──> BarSeries (mutable, optionally live)
                                   v
                          BarDataset (frozen, offline)
                                   │
-                     save/load, audit, research, backtest
+                     backtest_equity() / backtest_option()
+                     simulate() / simulate_portfolio()
 
 Market.datasets() ──> BarDatasetCollection ──align()──> AlignedData
 Market.quote() / stream_quote() ──> Quote (separate from historical bars)
-PaperBroker ──> account snapshots, durable journal, experimental paper orders
+PaperBroker ──> account snapshots, journal, EquityRunner / OptionRunner
 ```
 
 A **bar** contains open, high, low, close and volume (OHLCV) for one interval.

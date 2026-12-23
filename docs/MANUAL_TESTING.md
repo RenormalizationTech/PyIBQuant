@@ -67,7 +67,7 @@ no updates. A saved HTML snapshot does not continue updating.
 With no TWS, an optional external-provider daily preview is available:
 
 ```sh
-python -m pip install -e '.[yahoo]'
+python -m pip install '.[yahoo]'
 python -m pyibquant chart AAPL --provider yahoo --interval 1d --duration '1 Y' --no-browser
 ```
 
@@ -135,7 +135,7 @@ outside this package. The [option backtest](RESEARCH.md) is explicitly synthetic
 ## Cache checks
 
 ```sh
-python -m pip install -e '.[cache]'
+python -m pip install '.[cache]'
 ```
 
 Run the same fixed range twice within one `Market.ibkr(cache_dir="charts/manual-cache")`

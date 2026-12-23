@@ -1,39 +1,36 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
-- Simulate scheduled daily equity portfolios with whole shares, trading costs,
-  turnover, benchmark returns and tracking error.
-- Document public interfaces and upgrade rules. Dataset and collection readers
-  now require integer version markers, consistent with CSV metadata.
-- Test recovery of multiple partial fills, delayed fees and corrected executions
-  across reconnects and restarts.
-- Add optional delayed cash settlement to offline equity, option and multi-feed
-  simulations. Immediate reuse remains the default. Paper funding limits are unchanged.
-  Results record the funding mode and settlement policy. Check `available_cash`
-  on portfolios and curve points or `final_available_cash` in metrics.
-- Add a read-only two-session paper settlement check and offline coverage for
-  restoring an overnight holding with delayed fees.
-- Import and export CSV files for individual bar datasets and named collections.
-  Optional JSON metadata files preserve provenance and let you verify that the
-  CSV and its metadata still match.
-- Request bounded intraday stock and ETF bid, ask and midpoint bars. Preserve
-  optional trade counts in frozen datasets, alignment and the historical cache.
-- Add a Berkshire research example covering liquidity, lead-lag correlations,
-  exceptional moves and the time it takes price gaps to close.
+PyIBQuant brings market data, backtesting and experimental IBKR paper
+trading into one Python workflow. Start with the [offline example](README.md#run-your-first-backtest).
+Install from source with Python 3.11+ on macOS or Linux. The base package
+has no third-party dependencies.
 
-- Share completed-bar targets between equity simulation and paper runners.
-  Restore versioned callback settings and state from run checkpoints.
-- Add selected long-option breakout and reversal rules, premium limits and
-  persistent exit signals.
-- Add optional spread and price caps. Enforce submission stops and daily
-  budgets across runs sharing a journal.
-  Reconcile revised executions and recover paused after a connection failure.
-- Inspect preflight and journal status from the CLI. Compare simulations with
-  attributed runs and inspect execution markers on the paper dashboard.
-- Separate the live dashboard from exported HTML reports. Add a one-share
-  AAPL paper round trip that checks commissions and post-fill P&L on both legs.
-- Run offline tests on Python 3.11 and 3.14 in CI, with Ruff and mypy on 3.11.
+### Research
+
+- Download historical bars, inspect quotes and align multiple instruments.
+  Preserve data and provenance in JSON or CSV with a metadata sidecar.
+- Backtest equities and selected options with explicit costs and next-open
+  fills. Choose immediate reuse of proceeds or delayed cash settlement.
+- Rebalance [daily equity portfolios](docs/BACKTESTING.md#rebalance-a-portfolio)
+  and compare returns, turnover and tracking error with a benchmark.
+
+### Paper trading
+
+- Inspect accounts and recorded orders from the CLI or dashboard.
+  Sending paper orders requires explicit opt-in.
+- Reuse completed-bar strategies, reconcile fills and commissions, and
+  restore paused runs with the original order budget after a disconnect.
+
+### Limits and upgrades
+
+- No real-money execution, short selling or margin model. Paper execution
+  is limited to regular hours. Extended-hours bars are available separately.
+- The default settlement calendar covers 2026–2027. Existing paper journals
+  retain their policy. Simulated fills cannot establish live execution quality.
+- [Dataset and collection versions](docs/COMPATIBILITY.md) must be integers.
+  Valid version 1 files remain readable.
 
 ## 0.1.0.dev1
 

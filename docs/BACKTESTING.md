@@ -303,7 +303,7 @@ for warning in results["warnings"]:
     print("Assumption:", warning)
 ```
 
-With pandas (`python -m pip install -e '.[pandas]'`) you can slice the CSVs further:
+With pandas (`python -m pip install '.[pandas]'`) you can slice the CSVs further:
 
 ```python
 import pandas as pd

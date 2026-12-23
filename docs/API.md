@@ -7,7 +7,7 @@ For daily US stock/ETF prices without TWS, see the
 [Yahoo Finance API and examples](YAHOO.md#use-the-downloaded-bars-in-python).
 Yahoo uses `preview_bars()` rather than a `Market` connection.
 
-This reference covers the supported user-facing entry points in `0.1.0.dev1`.
+See [compatibility and upgrades](COMPATIBILITY.md) for the public API policy.
 Provider adapters, callback plumbing, journal internals and names beginning with
 `_` are implementation details. Construct connections with `Market.ibkr()` and
 `PaperBroker.ibkr()`, streams with `stream_quote()`, and frozen datasets with

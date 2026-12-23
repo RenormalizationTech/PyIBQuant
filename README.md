@@ -20,12 +20,15 @@ git clone https://github.com/RenormalizationTech/PyIBQuant.git
 cd PyIBQuant
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e .
+python -m pip install .
 python examples/quickstart_offline.py
 ```
 
 Expect final equity of `997.0` in the equity backtest and `1000.0` in the general
 simulator. Open `charts/quickstart/demo.html` to inspect the candles.
+
+See the [0.1.0 release notes and limitations](CHANGELOG.md#010) and
+[upgrade guide](docs/COMPATIBILITY.md) before using saved data or paper runs.
 
 ## Choose a workflow
 

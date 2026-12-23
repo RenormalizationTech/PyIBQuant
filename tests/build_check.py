@@ -80,8 +80,10 @@ def main() -> None:
             names = package.namelist()
             for asset in DASHBOARD_ASSETS:
                 assert f"pyibquant/visualization/{asset}" in names
-            for required in ('pyibquant/simulation.py', 'pyibquant/studies.py',
-                             'pyibquant/collection.py', 'pyibquant/py.typed',
+            for required in ('pyibquant/_bar_csv.py', 'pyibquant/_offline_funding.py',
+                             'pyibquant/portfolio.py', 'pyibquant/simulation.py',
+                             'pyibquant/studies.py', 'pyibquant/collection.py',
+                             'pyibquant/py.typed',
                              'pyibquant/visualization/chart.js',
                              'pyibquant/trading/cancel_check.py',
                              'pyibquant/trading/funding.py',
@@ -96,7 +98,8 @@ def main() -> None:
         python = environment / 'bin/python'
         run(str(python), '-m', 'pip', 'install', '--no-index', '--no-deps', str(wheel))
         run(str(python), '-I', str(archive_root / 'tests/wheel_smoke.py'))
-        run(str(python), '-I', str(archive_root / 'examples/portfolio_rebalance.py'))
+        for example in ('quickstart_offline.py', 'csv_roundtrip.py', 'portfolio_rebalance.py'):
+            run(str(python), '-I', str(archive_root / 'examples' / example), cwd=work)
         for command in ((), ('chart',), ('cache',), ('paper', 'preflight'), ('paper', 'status')):
             run(str(python), '-I', '-m', 'pyibquant', *command, '--help')
         # Cache inspection intentionally requires the optional Parquet extra.
